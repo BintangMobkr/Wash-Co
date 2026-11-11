@@ -31,7 +31,7 @@ py -m venv .venv
 - **Pesanan baru**
   - Identitas pelanggan: nama, nomor telepon/WhatsApp, alamat, jenis pelanggan.
   - Pilih satu atau beberapa paket cuci, berat cucian, ambil di outlet atau
-    antar ke alamat (Rp7.000/kg).
+    antar ke alamat (Rp7.000/km dari outlet ke alamat pelanggan).
   - Pembayaran Cash atau QRIS; gambar QRIS muncul saat memilih QRIS.
   - Total biaya dan estimasi selesai dihitung otomatis.
   - Setelah pesanan disimpan, tampil halaman terima kasih dengan tautan komplain
@@ -48,7 +48,7 @@ py -m venv .venv
 | Cuci | Rp7.000/kg | 3 hari |
 | Cuci Setrika | Rp10.000/kg | 3-5 hari |
 | Cuci Setrika Kilat | Rp15.000/kg | 1 hari |
-| Antar ke alamat | Rp7.000/kg | - |
+| Antar ke alamat | Rp7.000/km | - |
 
 Tarif dapat diubah dari dashboard owner. Perubahan tarif hanya berlaku untuk
 pesanan baru; pesanan lama tetap memakai tarif saat pesanan dibuat.

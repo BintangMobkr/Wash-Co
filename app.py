@@ -130,6 +130,14 @@ def init_db():
                 ON detail_pesanan (pesanan_id);
             """
         )
+        kolom_pesanan = {
+            kolom["name"]
+            for kolom in conn.execute("PRAGMA table_info(pesanan)").fetchall()
+        }
+        if "jarak_antar_km" not in kolom_pesanan:
+            conn.execute(
+                "ALTER TABLE pesanan ADD COLUMN jarak_antar_km REAL NOT NULL DEFAULT 0"
+            )
         jumlah_layanan = conn.execute("SELECT COUNT(*) FROM layanan").fetchone()[0]
         if jumlah_layanan == 0:
             conn.executemany(
@@ -240,6 +248,7 @@ def simpan_pesanan(
     layanan_terpilih,
     berat,
     antar,
+    jarak_antar_km,
     metode_bayar,
     sudah_bayar,
     catatan,
@@ -254,7 +263,7 @@ def simpan_pesanan(
     biaya_layanan = int(
         round(sum(layanan["harga_per_kg"] for layanan in layanan_terpilih) * berat)
     )
-    biaya_antar = int(round(TARIF_ANTAR * berat)) if antar else 0
+    biaya_antar = int(round(TARIF_ANTAR * jarak_antar_km)) if antar else 0
     total = biaya_layanan + biaya_antar
 
     conn = get_conn()
@@ -287,16 +296,17 @@ def simpan_pesanan(
         pesanan_id = cur.execute(
             """
             INSERT INTO pesanan (
-                kode, pelanggan_id, berat, pengambilan, biaya_antar,
+                kode, pelanggan_id, berat, pengambilan, jarak_antar_km, biaya_antar,
                 metode_bayar, status_bayar, status_pesanan, total,
                 tanggal_masuk, estimasi_selesai, catatan, dibuat_pada
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Baru', ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Baru', ?, ?, ?, ?, ?)
             """,
             (
                 kode,
                 pelanggan_id,
                 berat,
                 "Antar ke alamat" if antar else "Ambil di outlet",
+                jarak_antar_km if antar else 0,
                 biaya_antar,
                 metode_bayar,
                 "Lunas" if sudah_bayar else "Belum bayar",
@@ -419,7 +429,14 @@ def render_struk(kode):
         kiri, kanan = st.columns([2, 1])
         with kiri:
             st.write(f"Biaya layanan: **{rupiah(biaya_layanan)}**")
-            st.write(f"Biaya antar: **{rupiah(order['biaya_antar'])}**")
+            jarak_antar = float(order["jarak_antar_km"] or 0)
+            label_biaya_antar = (
+                f"Biaya antar ({jarak_antar:.1f} km × "
+                f"{rupiah(TARIF_ANTAR)}/km)"
+                if jarak_antar
+                else "Biaya antar"
+            )
+            st.write(f"{label_biaya_antar}: **{rupiah(order['biaya_antar'])}**")
             st.write(f"Estimasi selesai: **{tanggal_indo(order['estimasi_selesai'])}**")
             st.write(f"Status pesanan: **{order['status_pesanan']}**")
             st.write(
@@ -546,9 +563,15 @@ def buat_pdf_struk(order, details):
     )
     story.extend([detail_table, Spacer(1, 14)])
 
+    jarak_antar = float(order["jarak_antar_km"] or 0)
+    label_biaya_antar = (
+        f"Biaya antar ({jarak_antar:.1f} km x {rupiah(TARIF_ANTAR)}/km)"
+        if jarak_antar
+        else "Biaya antar"
+    )
     totals_rows = [
         ["Biaya layanan", rupiah(order["total"] - order["biaya_antar"])],
-        ["Biaya antar", rupiah(order["biaya_antar"])],
+        [label_biaya_antar, rupiah(order["biaya_antar"])],
         ["TOTAL", rupiah(order["total"])],
     ]
     totals_table = Table(totals_rows, colWidths=[130 * mm, 40 * mm])
@@ -644,7 +667,13 @@ def render_dashboard():
                 "Telepon": [o["telepon"] for o in orders],
                 "Layanan": [o["daftar_layanan"] for o in orders],
                 "Berat": [o["berat"] for o in orders],
-                "Antar": [o["biaya_antar"] for o in orders],
+                "Jarak antar (km)": [
+                    f"{float(o['jarak_antar_km']):.1f}"
+                    if o["jarak_antar_km"]
+                    else "-"
+                    for o in orders
+                ],
+                "Biaya antar": [o["biaya_antar"] for o in orders],
                 "Metode": [o["metode_bayar"] for o in orders],
                 "Pembayaran": [o["status_bayar"] for o in orders],
                 "Status": [o["status_pesanan"] for o in orders],
@@ -693,7 +722,7 @@ def render_dashboard():
         else:
             tampil = filtered.drop(columns=["Tanggal ISO"]).copy()
             tampil["Berat"] = tampil["Berat"].map(lambda x: f"{float(x):.1f} kg")
-            tampil["Antar"] = tampil["Antar"].map(
+            tampil["Biaya antar"] = tampil["Biaya antar"].map(
                 lambda x: rupiah(x) if x else "Gratis"
             )
             tampil["Total"] = tampil["Total"].map(rupiah)
@@ -864,12 +893,25 @@ def render_pesanan_baru():
         "Pengambilan pakaian",
         [
             "Ambil di outlet (gratis)",
-            f"Antar ke alamat (+{rupiah(TARIF_ANTAR)}/kg)",
+            f"Antar ke alamat ({rupiah(TARIF_ANTAR)}/km)",
         ],
         horizontal=True,
         key="order_pengambilan",
     )
     antar = pengambilan.startswith("Antar")
+    jarak_antar_km = (
+        st.number_input(
+            "Jarak dari outlet ke alamat (km)",
+            min_value=0.1,
+            max_value=500.0,
+            value=1.0,
+            step=0.1,
+            format="%.1f",
+            key="order_jarak_antar_km",
+        )
+        if antar
+        else 0.0
+    )
 
     st.markdown("### Pembayaran")
     metode = st.radio(
@@ -907,7 +949,7 @@ def render_pesanan_baru():
     biaya_layanan = int(
         round(sum(layanan["harga_per_kg"] for layanan in layanan_terpilih) * berat)
     )
-    biaya_antar = int(round(TARIF_ANTAR * berat)) if antar else 0
+    biaya_antar = int(round(TARIF_ANTAR * jarak_antar_km)) if antar else 0
     total = biaya_layanan + biaya_antar
 
     estimasi = date.today() + timedelta(
@@ -933,7 +975,8 @@ def render_pesanan_baru():
                 st.write("Belum ada paket cuci yang dipilih.")
             if antar:
                 st.write(
-                    f"Antar ke alamat · {rupiah(TARIF_ANTAR)}/kg × {berat:.1f} kg"
+                    f"Antar ke alamat · {rupiah(TARIF_ANTAR)}/km × "
+                    f"{jarak_antar_km:.1f} km"
                 )
             st.caption(f"Estimasi selesai: {tanggal_indo(estimasi)}")
         with kanan:
@@ -968,6 +1011,7 @@ def render_pesanan_baru():
                 layanan_terpilih=layanan_terpilih,
                 berat=berat,
                 antar=antar,
+                jarak_antar_km=jarak_antar_km,
                 metode_bayar=metode,
                 sudah_bayar=sudah_bayar,
                 catatan=catatan.strip(),
