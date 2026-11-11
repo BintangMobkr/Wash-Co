@@ -1,7 +1,7 @@
 # Wash&Co - Sistem Pencatatan Laundry
 
 Aplikasi sederhana untuk mencatat pesanan laundry Wash&Co. Dibuat dengan
-**Streamlit** dan **SQLite**, tanpa fitur login.
+**Streamlit** dan **SQLite**. Dashboard owner dilindungi sandi.
 
 ## Menjalankan aplikasi
 
@@ -21,6 +21,7 @@ py -m venv .venv
 ## Fitur
 
 - **Dashboard owner**
+  - Memerlukan sandi untuk dibuka.
   - Ringkasan jumlah pesanan, pesanan yang diproses, pendapatan lunas, dan piutang.
   - Daftar pesanan dengan filter status, metode bayar, dan pencarian.
   - Grafik pendapatan lunas per tanggal.
@@ -33,6 +34,8 @@ py -m venv .venv
     antar ke alamat (Rp7.000/kg).
   - Pembayaran Cash atau QRIS; gambar QRIS muncul saat memilih QRIS.
   - Total biaya dan estimasi selesai dihitung otomatis.
+  - Setelah pesanan disimpan, tampil halaman terima kasih dengan tautan komplain
+    WhatsApp dan opsi unduh struk PDF.
 - **Pelanggan**
   - Daftar pelanggan, jumlah pesanan, total belanja, dan pesanan terakhir.
 - **Struk**

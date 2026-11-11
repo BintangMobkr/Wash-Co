@@ -5,6 +5,7 @@ import sqlite3
 from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import quote
 from xml.sax.saxutils import escape
 
 import pandas as pd
@@ -597,6 +598,22 @@ def buat_pdf_struk(order, details):
 
 
 def render_dashboard():
+    if not st.session_state.get("owner_authenticated"):
+        st.markdown("### Dashboard owner")
+        with st.form("owner_login"):
+            sandi = st.text_input("Sandi dashboard owner", type="password")
+            masuk = st.form_submit_button("Masuk", type="primary")
+        if masuk:
+            if sandi == "1234567890":
+                st.session_state["owner_authenticated"] = True
+                st.rerun()
+            st.error("Sandi salah. Silakan coba lagi.")
+        return
+
+    if st.button("Keluar dari dashboard owner", key="owner_logout"):
+        st.session_state["owner_authenticated"] = False
+        st.rerun()
+
     if st.session_state.get("owner_flash"):
         st.success(st.session_state.pop("owner_flash"))
 
@@ -956,11 +973,24 @@ def render_pesanan_baru():
                 catatan=catatan.strip(),
             )
             st.session_state["last_order_kode"] = kode
-            st.session_state["order_flash"] = (
-                f"Pesanan {kode} berhasil disimpan. "
-                "Struk dapat dilihat pada tab **Struk**."
-            )
+            st.session_state["thank_you_order_kode"] = kode
             st.rerun()
+
+
+def render_thank_you(kode):
+    st.markdown("### Terima kasih!")
+    st.success("Terima kasih telah menggunakan layanan laundry Wash&Co.")
+    pesan_komplain = quote(
+        f"Halo Wash&Co, saya ingin menyampaikan komplain untuk pesanan {kode}."
+    )
+    st.link_button(
+        "Komplain via WhatsApp",
+        f"https://wa.me/6289637760930?text={pesan_komplain}",
+    )
+    render_struk(kode)
+    if st.button("Kembali ke menu utama", type="primary"):
+        del st.session_state["thank_you_order_kode"]
+        st.rerun()
 
 
 def render_pelanggan():
@@ -1046,23 +1076,24 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-if st.session_state.get("order_flash"):
-    st.success(st.session_state.pop("order_flash"))
+thank_you_order_kode = st.session_state.get("thank_you_order_kode")
+if thank_you_order_kode:
+    render_thank_you(thank_you_order_kode)
+else:
+    tab_owner, tab_baru, tab_pelanggan, tab_struk = st.tabs(
+        ["Dashboard owner", "Pesanan baru", "Pelanggan", "Struk"]
+    )
 
-tab_owner, tab_baru, tab_pelanggan, tab_struk = st.tabs(
-    ["Dashboard owner", "Pesanan baru", "Pelanggan", "Struk"]
-)
+    with tab_owner:
+        render_dashboard()
 
-with tab_owner:
-    render_dashboard()
+    with tab_baru:
+        render_pesanan_baru()
 
-with tab_baru:
-    render_pesanan_baru()
+    with tab_pelanggan:
+        render_pelanggan()
 
-with tab_pelanggan:
-    render_pelanggan()
-
-with tab_struk:
-    render_struk_tab()
+    with tab_struk:
+        render_struk_tab()
 
 st.caption("Wash&Co · Sistem pencatatan laundry · Data tersimpan di washco.db")
