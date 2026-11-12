@@ -46,19 +46,113 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-        .block-container {padding-top: 2.2rem; padding-bottom: 3rem; max-width: 1180px;}
-        h1, h2, h3 {color: #1f2937;}
-        .washco-title {
-            font-size: 2.6rem; font-weight: 800; letter-spacing: -1.5px;
-            line-height: 1.1; color: #1f2937; margin-bottom: 0;
+        :root {
+            --washco-navy: #12304a;
+            --washco-blue: #1677a8;
+            --washco-aqua: #17b6b0;
+            --washco-mist: #edf8fb;
+            --washco-ink: #19354b;
+            --washco-muted: #668095;
         }
-        .washco-sub {color: #6b7280; margin-top: .15rem; margin-bottom: 1.6rem;}
+        [data-testid="stAppViewContainer"] {
+            background:
+                radial-gradient(ellipse at 92% 3%, rgba(23, 182, 176, .11), transparent 30rem),
+                linear-gradient(180deg, #f3fbfd 0%, #f7fafc 48%, #eef6fa 100%);
+        }
+        [data-testid="stHeader"] {background: rgba(243, 251, 253, .86);}
+        .block-container {padding-top: 1.4rem; padding-bottom: 3rem; max-width: 1180px;}
+        h1, h2, h3, h4 {color: var(--washco-ink);}
+        .washco-title {
+            font-size: 2.15rem; font-weight: 800; letter-spacing: -1.1px;
+            line-height: 1.05; color: #ffffff; margin-bottom: .35rem;
+        }
+        .washco-hero {
+            position: relative; overflow: hidden; display: flex; align-items: center;
+            gap: 1rem; padding: 1.25rem 1.5rem; margin-bottom: 1.15rem;
+            border: 1px solid rgba(255,255,255,.25); border-radius: 20px;
+            background: linear-gradient(112deg, #12304a 0%, #176d91 58%, #17aeb0 100%);
+            box-shadow: 0 14px 32px rgba(18, 68, 96, .16);
+        }
+        .washco-hero::after {
+            content: ""; position: absolute; width: 210px; height: 210px;
+            right: 7%; top: -135px; border: 1px solid rgba(255,255,255,.18);
+            border-radius: 50%; box-shadow: 0 0 0 24px rgba(255,255,255,.045),
+                0 0 0 50px rgba(255,255,255,.035);
+        }
+        .washco-mark {
+            z-index: 1; display: grid; place-items: center; flex: 0 0 58px;
+            width: 58px; height: 58px; border: 1px solid rgba(255,255,255,.32);
+            border-radius: 17px; background: rgba(255,255,255,.15);
+            font-size: 1.85rem;
+        }
+        .washco-brand {z-index: 1;}
+        .washco-sub {color: #d7eff4; margin: 0; font-size: .96rem;}
+        .washco-tag {
+            z-index: 1; margin-left: auto; padding: .48rem .8rem;
+            border: 1px solid rgba(255,255,255,.25); border-radius: 999px;
+            color: #efffff; background: rgba(255,255,255,.12);
+            font-size: .73rem; font-weight: 700; letter-spacing: .08em;
+        }
+        div[data-testid="stTabs"] > div[role="tablist"] {
+            gap: .45rem; border-bottom: 1px solid #d5e7ee;
+        }
+        div[data-testid="stTabs"] button[role="tab"] {
+            border-radius: 11px 11px 0 0; color: #557187; font-weight: 650;
+        }
+        div[data-testid="stTabs"] button[role="tab"][aria-selected="true"] {
+            color: #116b91; background: rgba(255,255,255,.8);
+            border-bottom: 3px solid var(--washco-aqua);
+        }
         [data-testid="stMetric"] {
-            background: #ffffff; border: 1px solid #e5e7eb;
-            padding: 14px 16px; border-radius: 12px;
+            background: linear-gradient(145deg, #ffffff, #f5fbfd);
+            border: 1px solid #dcebf0; border-left: 4px solid var(--washco-aqua);
+            padding: 14px 16px; border-radius: 14px;
+            box-shadow: 0 5px 16px rgba(28, 79, 104, .055);
         }
         [data-testid="stMetricValue"] {font-size: 1.55rem;}
-        div[data-testid="stExpander"] {border: 1px solid #e5e7eb; border-radius: 10px;}
+        [data-testid="stMetricLabel"] {color: var(--washco-muted);}
+        div[data-testid="stExpander"] {
+            border: 1px solid #d9e9ef; border-radius: 13px;
+            background: rgba(255,255,255,.7);
+        }
+        [data-testid="stDataFrame"], [data-testid="stTable"] {
+            border: 1px solid #dcebf0; border-radius: 12px; overflow: hidden;
+        }
+        [data-testid="stForm"] {
+            border: 1px solid #dcebf0; border-radius: 14px;
+            background: rgba(255,255,255,.72); padding: 1rem;
+        }
+        [data-testid="stTextInput"] input, [data-testid="stTextArea"] textarea,
+        [data-testid="stNumberInput"] input, [data-testid="stSelectbox"] div[data-baseweb="select"] > div {
+            border-color: #c9dfe8; border-radius: 10px;
+        }
+        .stButton > button, .stDownloadButton > button, .stLinkButton > a {
+            border-radius: 10px; font-weight: 650;
+            transition: transform .15s ease, box-shadow .15s ease;
+        }
+        .stButton > button[kind="primary"], .stDownloadButton > button {
+            border: 0; color: white;
+            background: linear-gradient(105deg, #1478a5, #14a9a7);
+            box-shadow: 0 5px 14px rgba(20, 120, 165, .18);
+        }
+        .stButton > button:hover, .stDownloadButton > button:hover,
+        .stLinkButton > a:hover {
+            transform: translateY(-1px);
+            box-shadow: 0 7px 18px rgba(20, 120, 165, .2);
+        }
+        [data-testid="stAlert"] {border-radius: 12px;}
+        .washco-footer {
+            margin-top: 2rem; padding: .85rem 1rem; border: 1px solid #dcebf0;
+            border-radius: 12px; color: #668095; background: rgba(255,255,255,.72);
+            text-align: center; font-size: .85rem;
+        }
+        @media (max-width: 640px) {
+            .block-container {padding-top: .8rem;}
+            .washco-hero {gap: .75rem; padding: 1rem;}
+            .washco-mark {flex-basis: 48px; width: 48px; height: 48px;}
+            .washco-title {font-size: 1.8rem;}
+            .washco-tag {display: none;}
+        }
     </style>
     """,
     unsafe_allow_html=True,
@@ -733,7 +827,7 @@ def render_dashboard():
                     grafik,
                     x_label="Tanggal",
                     y_label="Pendapatan (Rp)",
-                    color="#FF4B4B",
+                    color="#17b6b0",
                 )
 
         with st.expander("Ubah status pesanan"):
@@ -1040,9 +1134,17 @@ def render_thank_you(kode):
 # ---------------------------------------------------------------------------
 init_db()
 
-st.markdown('<div class="washco-title">Wash&amp;Co</div>', unsafe_allow_html=True)
 st.markdown(
-    '<div class="washco-sub">Pemesanan dan pencatatan laundry</div>',
+    """
+    <div class="washco-hero">
+        <div class="washco-mark">🧺</div>
+        <div class="washco-brand">
+            <div class="washco-title">Wash&amp;Co</div>
+            <div class="washco-sub">Laundry care · Bersih, segar, dan wangi</div>
+        </div>
+        <div class="washco-tag">WASH · CARE · REPEAT</div>
+    </div>
+    """,
     unsafe_allow_html=True,
 )
 
@@ -1060,4 +1162,8 @@ else:
     with tab_pelanggan:
         render_pesanan_baru()
 
-st.caption("Wash&Co · Sistem pencatatan laundry · Data tersimpan di washco.db")
+st.markdown(
+    '<div class="washco-footer">🫧 Wash&amp;Co · Dirawat dengan bersih, '
+    'dikembalikan dengan segar · Layanan laundry untuk setiap hari</div>',
+    unsafe_allow_html=True,
+)

@@ -2,6 +2,7 @@
 
 Aplikasi sederhana untuk mencatat pesanan laundry Wash&Co. Dibuat dengan
 **Streamlit** dan **SQLite**. Dashboard owner dilindungi sandi.
+Tampilannya menggunakan tema laundry bernuansa biru dan aqua.
 
 ## Menjalankan aplikasi
 
