@@ -30,7 +30,7 @@ py -m venv .venv
   - Kelola tarif dan durasi layanan.
 - **Pesanan baru**
   - Identitas pelanggan: nama, nomor telepon/WhatsApp, alamat, jenis pelanggan.
-  - Pilih satu atau beberapa paket cuci, berat cucian, ambil di outlet atau
+  - Pilih satu paket cuci, berat cucian, ambil di outlet atau
     antar ke alamat (Rp7.000/km dari outlet ke alamat pelanggan).
   - Pembayaran Cash atau QRIS; gambar QRIS muncul saat memilih QRIS.
   - Total biaya dan estimasi selesai dihitung otomatis.

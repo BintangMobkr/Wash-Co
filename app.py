@@ -873,10 +873,9 @@ def render_pesanan_baru():
     )
 
     st.markdown("### Detail layanan")
-    pilihan_layanan = st.multiselect(
-        "Paket cuci (bisa pilih lebih dari satu)",
+    pilihan_layanan = st.selectbox(
+        "Paket cuci",
         options=list(peta_layanan.keys()),
-        default=[layanan_list[0]["id"]],
         format_func=lambda id_layanan: label_layanan(peta_layanan[id_layanan]),
         key="order_layanan",
     )
@@ -943,9 +942,7 @@ def render_pesanan_baru():
                 st.warning("Gambar QRIS belum tersedia.")
         st.caption("Scan QRIS untuk membayar sesuai total pesanan di bawah.")
 
-    layanan_terpilih = [
-        peta_layanan[id_layanan] for id_layanan in pilihan_layanan
-    ]
+    layanan_terpilih = [peta_layanan[pilihan_layanan]]
     biaya_layanan = int(
         round(sum(layanan["harga_per_kg"] for layanan in layanan_terpilih) * berat)
     )
