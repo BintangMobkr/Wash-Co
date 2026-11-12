@@ -732,8 +732,23 @@ def render_dashboard():
             lunas = filtered[filtered["Pembayaran"] == "Lunas"]
             if not lunas.empty:
                 st.markdown("### Pendapatan lunas per tanggal")
-                grafik = lunas.groupby("Tanggal ISO")["Total"].sum()
-                st.bar_chart(grafik, color="#FF4B4B")
+                grafik = (
+                    lunas.assign(
+                        Tanggal=pd.to_datetime(lunas["Tanggal ISO"])
+                    )
+                    .groupby("Tanggal")["Total"]
+                    .sum()
+                    .sort_index()
+                    .asfreq("D", fill_value=0)
+                    .rename_axis("Tanggal")
+                    .rename("Pendapatan (Rp)")
+                )
+                st.line_chart(
+                    grafik,
+                    x_label="Tanggal",
+                    y_label="Pendapatan (Rp)",
+                    color="#FF4B4B",
+                )
 
         with st.expander("Ubah status pesanan"):
             peta_pesanan = {

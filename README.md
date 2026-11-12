@@ -24,7 +24,7 @@ py -m venv .venv
   - Memerlukan sandi untuk dibuka.
   - Ringkasan jumlah pesanan, pesanan yang diproses, pendapatan lunas, dan piutang.
   - Daftar pesanan dengan filter status, metode bayar, dan pencarian.
-  - Grafik pendapatan lunas per tanggal.
+  - Grafik garis pendapatan lunas per tanggal.
   - Ubah status pesanan (`Baru`, `Dicuci`, `Siap diambil`, `Sudah diambil`)
     dan status pembayaran (`Belum bayar`, `Lunas`).
   - Kelola tarif dan durasi layanan.
