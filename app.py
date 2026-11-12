@@ -743,6 +743,12 @@ def render_dashboard():
                     .rename_axis("Tanggal")
                     .rename("Pendapatan (Rp)")
                 )
+                rentang_tanggal = pd.date_range(
+                    grafik.index.min() - pd.Timedelta(days=1),
+                    grafik.index.max() + pd.Timedelta(days=1),
+                    freq="D",
+                )
+                grafik = grafik.reindex(rentang_tanggal, fill_value=0)
                 st.line_chart(
                     grafik,
                     x_label="Tanggal",
