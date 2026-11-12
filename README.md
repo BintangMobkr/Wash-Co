@@ -28,18 +28,14 @@ py -m venv .venv
   - Ubah status pesanan (`Baru`, `Dicuci`, `Siap diambil`, `Sudah diambil`)
     dan status pembayaran (`Belum bayar`, `Lunas`).
   - Kelola tarif dan durasi layanan.
-- **Pesanan baru**
+- **Dashboard pelanggan**
   - Identitas pelanggan: nama, nomor telepon/WhatsApp, alamat, jenis pelanggan.
   - Pilih satu paket cuci, berat cucian, ambil di outlet atau
     antar ke alamat (Rp7.000/km dari outlet ke alamat pelanggan).
   - Pembayaran Cash atau QRIS; gambar QRIS muncul saat memilih QRIS.
   - Total biaya dan estimasi selesai dihitung otomatis.
-  - Setelah pesanan disimpan, tampil halaman terima kasih dengan tautan komplain
-    WhatsApp dan opsi unduh struk PDF.
-- **Pelanggan**
-  - Daftar pelanggan, jumlah pesanan, total belanja, dan pesanan terakhir.
-- **Struk**
-  - Struk pesanan lengkap dan unduh struk dalam format `.pdf`.
+  - Setelah pesanan disimpan, pelanggan mendapat halaman terima kasih dengan
+    tautan komplain WhatsApp dan opsi unduh struk PDF.
 
 ## Tarif awal
 

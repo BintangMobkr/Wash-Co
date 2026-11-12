@@ -220,26 +220,6 @@ def get_order_details(pesanan_id):
         conn.close()
 
 
-def get_pelanggan_summary():
-    conn = get_conn()
-    try:
-        return conn.execute(
-            """
-            SELECT pl.*,
-                   COUNT(p.id) AS jumlah_pesanan,
-                   COALESCE(SUM(CASE WHEN p.status_bayar = 'Lunas'
-                                     THEN p.total ELSE 0 END), 0) AS total_belanja,
-                   MAX(p.tanggal_masuk) AS terakhir_pesanan
-            FROM pelanggan pl
-            LEFT JOIN pesanan p ON p.pelanggan_id = pl.id
-            GROUP BY pl.id
-            ORDER BY pl.nama COLLATE NOCASE
-            """
-        ).fetchall()
-    finally:
-        conn.close()
-
-
 def simpan_pesanan(
     nama,
     telepon,
@@ -656,7 +636,7 @@ def render_dashboard():
 
     if not orders:
         st.info(
-            "Belum ada pesanan. Buat pesanan pertama dari tab **Pesanan baru**."
+            "Belum ada pesanan. Buat pesanan pertama dari **Dashboard pelanggan**."
         )
     else:
         data = pd.DataFrame(
@@ -1055,78 +1035,6 @@ def render_thank_you(kode):
         st.rerun()
 
 
-def render_pelanggan():
-    st.markdown("### Data pelanggan")
-    cari = st.text_input(
-        "Cari nama atau nomor telepon",
-        placeholder="Ketik nama atau nomor telepon",
-        key="cari_pelanggan",
-    )
-
-    pelanggan_list = get_pelanggan_summary()
-    if not pelanggan_list:
-        st.info(
-            "Belum ada pelanggan. Data pelanggan otomatis tersimpan saat pesanan "
-            "dibuat."
-        )
-        return
-
-    data = pd.DataFrame(
-        {
-            "Nama": [p["nama"] for p in pelanggan_list],
-            "Telepon": [p["telepon"] for p in pelanggan_list],
-            "Alamat": [p["alamat"] for p in pelanggan_list],
-            "Jenis": [p["jenis"] for p in pelanggan_list],
-            "Jumlah pesanan": [p["jumlah_pesanan"] for p in pelanggan_list],
-            "Total belanja": [p["total_belanja"] for p in pelanggan_list],
-            "Terakhir pesanan": [
-                tanggal_indo(p["terakhir_pesanan"]) if p["terakhir_pesanan"] else "-"
-                for p in pelanggan_list
-            ],
-        }
-    )
-
-    if cari.strip():
-        teks = cari.strip().lower()
-        gabungan = data["Nama"].astype(str) + " " + data["Telepon"].astype(str)
-        data = data[gabungan.str.lower().str.contains(teks, regex=False)]
-
-    if data.empty:
-        st.info("Pelanggan tidak ditemukan.")
-        return
-
-    tampil = data.copy()
-    tampil["Total belanja"] = tampil["Total belanja"].map(rupiah)
-    st.dataframe(tampil, hide_index=True, width="stretch")
-    st.caption(f"{len(tampil)} pelanggan")
-
-
-def render_struk_tab():
-    orders = get_orders()
-    if not orders:
-        st.info(
-            "Belum ada pesanan. Struk akan muncul otomatis setelah pesanan dibuat."
-        )
-        return
-
-    label = {
-        o["kode"]: f"{o['kode']} · {o['nama']} · {tanggal_indo(o['tanggal_masuk'])}"
-        for o in orders
-    }
-    kode_list = list(label.keys())
-    last_order = st.session_state.get("last_order_kode")
-    default_index = kode_list.index(last_order) if last_order in kode_list else 0
-
-    pilihan = st.selectbox(
-        "Pilih pesanan",
-        kode_list,
-        index=default_index,
-        format_func=lambda kode: label[kode],
-        key=f"struk_pilih_{last_order or 'awal'}",
-    )
-    render_struk(pilihan)
-
-
 # ---------------------------------------------------------------------------
 # Aplikasi
 # ---------------------------------------------------------------------------
@@ -1142,20 +1050,14 @@ thank_you_order_kode = st.session_state.get("thank_you_order_kode")
 if thank_you_order_kode:
     render_thank_you(thank_you_order_kode)
 else:
-    tab_owner, tab_baru, tab_pelanggan, tab_struk = st.tabs(
-        ["Dashboard owner", "Pesanan baru", "Pelanggan", "Struk"]
+    tab_owner, tab_pelanggan = st.tabs(
+        ["Dashboard owner", "Dashboard pelanggan"]
     )
 
     with tab_owner:
         render_dashboard()
 
-    with tab_baru:
-        render_pesanan_baru()
-
     with tab_pelanggan:
-        render_pelanggan()
-
-    with tab_struk:
-        render_struk_tab()
+        render_pesanan_baru()
 
 st.caption("Wash&Co · Sistem pencatatan laundry · Data tersimpan di washco.db")
