@@ -1,5 +1,6 @@
 """Wash&Co - aplikasi pencatatan laundry (Streamlit + SQLite)."""
 
+import os
 import re
 import sqlite3
 from datetime import date, datetime, timedelta
@@ -10,6 +11,8 @@ from xml.sax.saxutils import escape
 
 import pandas as pd
 import streamlit as st
+import auth as rbac
+from streamlit.errors import StreamlitSecretNotFoundError
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
@@ -28,7 +31,7 @@ DB_PATH = BASE_DIR / "washco.db"
 QRIS_IMAGE = BASE_DIR / "assets" / "qris.png"
 
 TARIF_ANTAR = 7_000
-STATUS_PESANAN = ["Baru", "Dicuci", "Siap diambil", "Sudah diambil"]
+STATUS_PESANAN = ["Baru", "Dicuci", "Siap diambil", "Sudah diambil", "Dibatalkan"]
 STATUS_BAYAR = ["Belum bayar", "Lunas"]
 METODE_BAYAR = ["Cash", "QRIS"]
 JENIS_PELANGGAN = ["Umum", "Mahasiswa", "Pelajar", "Karyawan"]
@@ -245,6 +248,7 @@ def init_db():
                     ("Cuci Setrika Kilat", 15_000, 1, "Cuci setrika ekspres, selesai 1 hari"),
                 ],
             )
+        rbac.initialize_auth_schema(conn)
         conn.commit()
     finally:
         conn.close()
@@ -254,6 +258,214 @@ def get_layanan():
     conn = get_conn()
     try:
         return conn.execute("SELECT * FROM layanan ORDER BY id").fetchall()
+    finally:
+        conn.close()
+
+
+def get_signed_in_user():
+    user_id = st.session_state.get("auth_user_id")
+    if user_id is None:
+        return None
+    conn = get_conn()
+    try:
+        user = rbac.get_active_user(conn, user_id)
+    finally:
+        conn.close()
+    if user is None:
+        st.session_state.pop("auth_user_id", None)
+    return user
+
+
+def get_legacy_owner_password():
+    password = os.environ.get("OWNER_PASSWORD")
+    if password is not None:
+        return password
+    try:
+        password = st.secrets.get("OWNER_PASSWORD")
+    except StreamlitSecretNotFoundError:
+        password = None
+    return password or rbac.LEGACY_OWNER_PASSWORD
+
+
+def get_owner_summary():
+    conn = get_conn()
+    try:
+        summary = conn.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   SUM(CASE
+                       WHEN status_pesanan NOT IN ('Sudah diambil', 'Dibatalkan')
+                       THEN 1 ELSE 0
+                   END) AS in_progress,
+                   SUM(CASE
+                       WHEN status_bayar = 'Lunas'
+                            AND status_pesanan != 'Dibatalkan'
+                       THEN total ELSE 0
+                   END) AS paid,
+                   SUM(CASE
+                       WHEN status_bayar != 'Lunas'
+                            AND status_pesanan != 'Dibatalkan'
+                       THEN total ELSE 0
+                   END) AS unpaid
+            FROM pesanan
+            """
+        ).fetchone()
+        services = conn.execute(
+            """
+            SELECT l.nama,
+                   COUNT(DISTINCT CASE
+                       WHEN p.status_pesanan != 'Dibatalkan' THEN p.id
+                   END) AS jumlah
+            FROM layanan l
+            LEFT JOIN detail_pesanan d ON d.layanan_id = l.id
+            LEFT JOIN pesanan p ON p.id = d.pesanan_id
+            GROUP BY l.id, l.nama
+            ORDER BY jumlah DESC, l.nama
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    return summary, services
+
+
+def save_order_status(order, status, payment_status, user, reason=""):
+    if status not in STATUS_PESANAN:
+        raise ValueError("Status pesanan tidak valid.")
+    if payment_status not in STATUS_BAYAR:
+        raise ValueError("Status pembayaran tidak valid.")
+    if status != order["status_pesanan"]:
+        rbac.require_permission(user["role"], "update_order_status")
+    if payment_status != order["status_bayar"]:
+        rbac.require_permission(user["role"], "update_payment")
+    if status == "Dibatalkan":
+        rbac.require_permission(user["role"], "cancel_order")
+        if not reason.strip():
+            raise ValueError("Alasan pembatalan wajib diisi.")
+    if order["status_pesanan"] == "Dibatalkan" and status != "Dibatalkan":
+        rbac.require_permission(user["role"], "cancel_order")
+
+    conn = get_conn()
+    try:
+        with conn:
+            conn.execute(
+                """
+                UPDATE pesanan
+                SET status_pesanan = ?, status_bayar = ?
+                WHERE id = ?
+                """,
+                (status, payment_status, order["id"]),
+            )
+            if status != order["status_pesanan"]:
+                rbac.log_action(
+                    conn,
+                    user["id"],
+                    "order_cancelled" if status == "Dibatalkan" else "order_status_changed",
+                    order["kode"],
+                    reason,
+                )
+            if payment_status != order["status_bayar"]:
+                rbac.log_action(
+                    conn, user["id"], "payment_status_changed", order["kode"]
+                )
+    finally:
+        conn.close()
+
+
+def update_order_details(
+    order,
+    user,
+    service_id,
+    weight,
+    pickup_method,
+    delivery_distance,
+    payment_method,
+    note,
+    reason,
+):
+    rbac.require_permission(user["role"], "edit_order")
+    if order["status_pesanan"] == "Dibatalkan":
+        raise ValueError("Pesanan yang dibatalkan tidak dapat diubah.")
+    if not reason.strip():
+        raise ValueError("Alasan perubahan pesanan wajib diisi.")
+    if not 0.1 <= weight <= 100:
+        raise ValueError("Berat cucian harus antara 0,1 dan 100 kg.")
+    if pickup_method not in ("Ambil di outlet", "Antar ke alamat"):
+        raise ValueError("Metode pengambilan tidak valid.")
+    if payment_method not in METODE_BAYAR:
+        raise ValueError("Metode pembayaran tidak valid.")
+    delivery_required = pickup_method == "Antar ke alamat"
+    if delivery_required and delivery_distance <= 0:
+        raise ValueError("Jarak pengantaran harus lebih dari 0 km.")
+
+    conn = get_conn()
+    try:
+        service = conn.execute(
+            """
+            SELECT id, harga_per_kg, durasi_hari
+            FROM layanan
+            WHERE id = ?
+            """,
+            (service_id,),
+        ).fetchone()
+        if service is None:
+            raise ValueError("Layanan tidak ditemukan.")
+        old_detail = conn.execute(
+            """
+            SELECT layanan_id, harga_per_kg
+            FROM detail_pesanan
+            WHERE pesanan_id = ?
+            ORDER BY id
+            LIMIT 1
+            """,
+            (order["id"],),
+        ).fetchone()
+        service_rate = (
+            old_detail["harga_per_kg"]
+            if old_detail and old_detail["layanan_id"] == service_id
+            else service["harga_per_kg"]
+        )
+        delivery_fee = (
+            int(round(TARIF_ANTAR * delivery_distance)) if delivery_required else 0
+        )
+        total = int(round(service_rate * weight)) + delivery_fee
+        estimate = date.fromisoformat(order["tanggal_masuk"]) + timedelta(
+            days=service["durasi_hari"]
+        )
+        with conn:
+            conn.execute(
+                """
+                UPDATE pesanan
+                SET berat = ?, pengambilan = ?, jarak_antar_km = ?,
+                    biaya_antar = ?, metode_bayar = ?, total = ?,
+                    estimasi_selesai = ?, catatan = ?
+                WHERE id = ?
+                """,
+                (
+                    weight,
+                    pickup_method,
+                    delivery_distance if delivery_required else 0,
+                    delivery_fee,
+                    payment_method,
+                    total,
+                    estimate.isoformat(),
+                    note.strip(),
+                    order["id"],
+                ),
+            )
+            conn.execute(
+                "DELETE FROM detail_pesanan WHERE pesanan_id = ?",
+                (order["id"],),
+            )
+            conn.execute(
+                """
+                INSERT INTO detail_pesanan (pesanan_id, layanan_id, harga_per_kg)
+                VALUES (?, ?, ?)
+                """,
+                (order["id"], service_id, service_rate),
+            )
+            rbac.log_action(
+                conn, user["id"], "order_details_changed", order["kode"], reason
+            )
     finally:
         conn.close()
 
@@ -310,6 +522,24 @@ def get_order_details(pesanan_id):
             """,
             (pesanan_id,),
         ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_order_service_id(pesanan_id):
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            """
+            SELECT layanan_id
+            FROM detail_pesanan
+            WHERE pesanan_id = ?
+            ORDER BY id
+            LIMIT 1
+            """,
+            (pesanan_id,),
+        ).fetchone()
+        return row["layanan_id"] if row else None
     finally:
         conn.close()
 
@@ -695,30 +925,181 @@ def buat_pdf_struk(order, details):
 
 
 def render_dashboard():
-    if not st.session_state.get("owner_authenticated"):
-        st.markdown("### Dashboard owner")
-        with st.form("owner_login"):
-            sandi = st.text_input("Sandi dashboard owner", type="password")
-            masuk = st.form_submit_button("Masuk", type="primary")
-        if masuk:
-            if sandi == "1234567890":
-                st.session_state["owner_authenticated"] = True
+    user = get_signed_in_user()
+    if user is None:
+        conn = get_conn()
+        try:
+            needs_setup = rbac.active_user_count(conn) == 0
+        finally:
+            conn.close()
+        if needs_setup:
+            st.markdown("### Migrasi akun owner")
+            st.info(
+                "Masukkan sandi dashboard owner lama untuk membuat akun Owner "
+                "dan Kepala. Ini hanya dapat dilakukan sekali. Setelah migrasi, "
+                "sandi lama tidak berlaku; gunakan sandi baru minimal 12 karakter."
+            )
+            with st.form("initial_accounts_form"):
+                legacy_password = st.text_input(
+                    "Sandi dashboard owner lama", type="password"
+                )
+                st.markdown("#### Akun Owner")
+                owner_username = st.text_input("Username Owner")
+                owner_name = st.text_input("Nama Owner")
+                owner_password = st.text_input(
+                    "Kata sandi Owner", type="password"
+                )
+                st.markdown("#### Akun Kepala")
+                head_username = st.text_input("Username Kepala")
+                head_name = st.text_input("Nama Kepala")
+                head_password = st.text_input(
+                    "Kata sandi Kepala", type="password"
+                )
+                create_accounts = st.form_submit_button(
+                    "Migrasikan akun", type="primary"
+                )
+            if create_accounts:
+                conn = get_conn()
+                try:
+                    rbac.create_initial_accounts(
+                        conn,
+                        legacy_password,
+                        get_legacy_owner_password(),
+                        {
+                            "username": owner_username,
+                            "display_name": owner_name,
+                            "password": owner_password,
+                        },
+                        {
+                            "username": head_username,
+                            "display_name": head_name,
+                            "password": head_password,
+                        },
+                    )
+                except (ValueError, sqlite3.IntegrityError) as error:
+                    st.error(
+                        str(error)
+                        if isinstance(error, ValueError)
+                        else "Username sudah digunakan. Pilih username yang berbeda."
+                    )
+                else:
+                    st.success("Akun awal dibuat. Silakan masuk.")
+                    st.rerun()
+                finally:
+                    conn.close()
+            return
+
+        st.markdown("### Masuk ke dashboard")
+        with st.form("user_login_form"):
+            username = st.text_input("Username")
+            password = st.text_input("Kata sandi", type="password")
+            submitted = st.form_submit_button("Masuk", type="primary")
+        if submitted:
+            conn = get_conn()
+            try:
+                user = rbac.authenticate_user(conn, username, password)
+            finally:
+                conn.close()
+            if user is None:
+                st.error("Username atau kata sandi salah.")
+            else:
+                st.session_state["auth_user_id"] = user["id"]
                 st.rerun()
-            st.error("Sandi salah. Silakan coba lagi.")
         return
 
-    if st.button("Keluar dari dashboard owner", key="owner_logout"):
-        st.session_state["owner_authenticated"] = False
+    st.caption(f"Masuk sebagai **{user['display_name']} · {user['role']}**")
+    if st.button("Keluar dari dashboard", key="user_logout"):
+        st.session_state.pop("auth_user_id", None)
         st.rerun()
 
     if st.session_state.get("owner_flash"):
         st.success(st.session_state.pop("owner_flash"))
 
+    if user["role"] == rbac.ROLE_OWNER:
+        if not rbac.has_permission(user["role"], "view_owner_dashboard"):
+            st.error("Akses dashboard Owner tidak diizinkan.")
+            return
+        render_owner_dashboard(user)
+        render_change_password(user)
+        return
+
+    if not rbac.has_permission(user["role"], "view_orders"):
+        st.error("Akun ini tidak memiliki akses operasional.")
+        return
+
+    render_operational_dashboard(user)
+    if rbac.has_permission(user["role"], "manage_staff"):
+        render_staff_management(user)
+        render_audit_history(user)
+    if rbac.has_permission(user["role"], "change_password"):
+        render_change_password(user)
+
+
+def render_owner_dashboard(user):
+    rbac.require_permission(user["role"], "view_owner_dashboard")
+    summary, services = get_owner_summary()
+    total_pesanan = summary["total"] or 0
+    aktif = summary["in_progress"] or 0
+    pendapatan = summary["paid"] or 0
+    belum_bayar = summary["unpaid"] or 0
+
+    st.markdown("### Ringkasan usaha")
+    st.caption(
+        "Ringkasan ini hanya-baca. Owner tidak dapat membuka daftar, "
+        "kontak pelanggan, atau mengubah data operasional."
+    )
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total pesanan", total_pesanan)
+    c2.metric("Masih diproses", aktif)
+    c3.markdown("**Ringkasan keuangan**")
+    c3.metric("Pendapatan (lunas)", rupiah(pendapatan))
+    c3.caption(f"Belum dibayar: {rupiah(belum_bayar)}")
+    if not services:
+        c4.info("Belum ada data layanan.")
+    else:
+        service_counts = [service["jumlah"] for service in services]
+        best_count = max(service_counts)
+        least_count = min(service_counts)
+        best = [
+            service["nama"]
+            for service in services
+            if service["jumlah"] == best_count
+        ]
+        least = [
+            service["nama"]
+            for service in services
+            if service["jumlah"] == least_count
+        ]
+        c4.markdown("**Popularitas layanan**")
+        c4.write(f"Terlaris: **{', '.join(best)}**")
+        c4.caption(f"{best_count} pesanan")
+        c4.write(f"Paling sedikit: **{', '.join(least)}**")
+        c4.caption(
+            f"{least_count} pesanan · berlaku untuk seluruh data"
+        )
+
+
+def render_operational_dashboard(user):
+    rbac.require_permission(user["role"], "view_orders")
     orders = get_orders()
     total_pesanan = len(orders)
-    aktif = sum(1 for o in orders if o["status_pesanan"] != "Sudah diambil")
-    pendapatan = sum(o["total"] for o in orders if o["status_bayar"] == "Lunas")
-    belum_bayar = sum(o["total"] for o in orders if o["status_bayar"] != "Lunas")
+    aktif = sum(
+        1
+        for o in orders
+        if o["status_pesanan"] not in ("Sudah diambil", "Dibatalkan")
+    )
+    pendapatan = sum(
+        o["total"]
+        for o in orders
+        if o["status_bayar"] == "Lunas"
+        and o["status_pesanan"] != "Dibatalkan"
+    )
+    belum_bayar = sum(
+        o["total"]
+        for o in orders
+        if o["status_bayar"] != "Lunas"
+        and o["status_pesanan"] != "Dibatalkan"
+    )
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total pesanan", total_pesanan)
@@ -830,7 +1211,7 @@ def render_dashboard():
                     color="#17b6b0",
                 )
 
-        with st.expander("Ubah status pesanan"):
+        with st.expander("Ubah status pesanan atau pembayaran"):
             peta_pesanan = {
                 f"{o['kode']} - {o['nama']}": o for o in orders
             }
@@ -840,11 +1221,23 @@ def render_dashboard():
                 key="ubah_pesanan",
             )
             pesanan = peta_pesanan[label]
+            can_cancel = rbac.has_permission(user["role"], "cancel_order")
+            allowed_statuses = (
+                STATUS_PESANAN
+                if can_cancel
+                else [
+                    status
+                    for status in STATUS_PESANAN
+                    if status != "Dibatalkan"
+                ]
+            )
+            if pesanan["status_pesanan"] == "Dibatalkan" and not can_cancel:
+                allowed_statuses = ["Dibatalkan"]
 
             kiri, kanan = st.columns(2)
             status_sekarang = (
-                STATUS_PESANAN.index(pesanan["status_pesanan"])
-                if pesanan["status_pesanan"] in STATUS_PESANAN
+                allowed_statuses.index(pesanan["status_pesanan"])
+                if pesanan["status_pesanan"] in allowed_statuses
                 else 0
             )
             bayar_sekarang = (
@@ -854,7 +1247,7 @@ def render_dashboard():
             )
             status_baru = kiri.selectbox(
                 "Status pesanan",
-                STATUS_PESANAN,
+                allowed_statuses,
                 index=status_sekarang,
                 key=f"status_{pesanan['id']}",
             )
@@ -864,30 +1257,174 @@ def render_dashboard():
                 index=bayar_sekarang,
                 key=f"bayar_{pesanan['id']}",
             )
+            alasan = ""
+            if can_cancel and status_baru == "Dibatalkan":
+                alasan = st.text_input(
+                    "Alasan pembatalan wajib diisi",
+                    key=f"alasan_batal_{pesanan['id']}",
+                )
 
             if st.button(
-                "Simpan perubahan",
+                "Simpan status",
                 type="primary",
-                key="ubah_status",
+                key=f"ubah_status_{pesanan['id']}",
             ):
-                conn = get_conn()
                 try:
-                    conn.execute(
-                        """
-                        UPDATE pesanan
-                        SET status_pesanan = ?, status_bayar = ?
-                        WHERE id = ?
-                        """,
-                        (status_baru, bayar_baru, pesanan["id"]),
+                    save_order_status(
+                        pesanan,
+                        status_baru,
+                        bayar_baru,
+                        user,
+                        reason=alasan,
                     )
-                    conn.commit()
-                finally:
-                    conn.close()
-                st.session_state["owner_flash"] = (
-                    f"Pesanan {pesanan['kode']} berhasil diperbarui."
-                )
-                st.rerun()
+                except (ValueError, PermissionError) as error:
+                    st.error(str(error))
+                else:
+                    st.session_state["owner_flash"] = (
+                        f"Pesanan {pesanan['kode']} berhasil diperbarui."
+                    )
+                    st.rerun()
 
+        if rbac.has_permission(user["role"], "edit_order"):
+            with st.expander("Ubah detail pesanan"):
+                edit_labels = {
+                    f"{o['kode']} - {o['nama']}": o for o in orders
+                    if o["status_pesanan"] != "Dibatalkan"
+                }
+                if edit_labels:
+                    selected_label = st.selectbox(
+                        "Pilih pesanan untuk diubah",
+                        list(edit_labels),
+                        key="edit_order_select",
+                    )
+                    selected_order = edit_labels[selected_label]
+                    service_options = get_layanan()
+                    current_service_id = get_order_service_id(
+                        selected_order["id"]
+                    )
+                    service_ids = [service["id"] for service in service_options]
+                    current_service_index = (
+                        service_ids.index(current_service_id)
+                        if current_service_id in service_ids
+                        else 0
+                    )
+                    service_id = st.selectbox(
+                        "Layanan",
+                        service_ids,
+                        index=current_service_index,
+                        format_func=lambda value: next(
+                            service["nama"]
+                            for service in service_options
+                            if service["id"] == value
+                        ),
+                        key=f"edit_order_service_{selected_order['id']}",
+                    )
+                    edit_weight = st.number_input(
+                        "Berat cucian (kg)",
+                        min_value=0.1,
+                        max_value=100.0,
+                        value=float(selected_order["berat"]),
+                        step=0.1,
+                        key=f"edit_order_weight_{selected_order['id']}",
+                    )
+                    pickup_options = ("Ambil di outlet", "Antar ke alamat")
+                    current_pickup = (
+                        "Antar ke alamat"
+                        if selected_order["pengambilan"] == "Antar ke alamat"
+                        else "Ambil di outlet"
+                    )
+                    pickup = st.selectbox(
+                        "Pengambilan",
+                        pickup_options,
+                        index=pickup_options.index(current_pickup),
+                        key=f"edit_order_pickup_{selected_order['id']}",
+                    )
+                    edit_distance = (
+                        st.number_input(
+                            "Jarak antar (km)",
+                            min_value=0.1,
+                            max_value=500.0,
+                            value=max(
+                                float(selected_order["jarak_antar_km"]), 0.1
+                            ),
+                            step=0.1,
+                            key=f"edit_order_distance_{selected_order['id']}",
+                        )
+                        if pickup == "Antar ke alamat"
+                        else 0.0
+                    )
+                    payment_options = METODE_BAYAR
+                    current_payment_method = (
+                        selected_order["metode_bayar"]
+                        if selected_order["metode_bayar"] in payment_options
+                        else payment_options[0]
+                    )
+                    edit_payment_method = st.selectbox(
+                        "Metode pembayaran",
+                        payment_options,
+                        index=payment_options.index(current_payment_method),
+                        key=f"edit_order_payment_method_{selected_order['id']}",
+                    )
+                    edit_note = st.text_input(
+                        "Catatan pesanan",
+                        value=selected_order["catatan"],
+                        key=f"edit_order_note_{selected_order['id']}",
+                    )
+                    edit_reason = st.text_input(
+                        "Alasan perubahan wajib diisi",
+                        key=f"edit_order_reason_{selected_order['id']}",
+                    )
+                    if st.button(
+                        "Simpan detail pesanan",
+                        type="primary",
+                        key="save_order_details",
+                    ):
+                        try:
+                            update_order_details(
+                                selected_order,
+                                user,
+                                service_id,
+                                edit_weight,
+                                pickup,
+                                edit_distance,
+                                edit_payment_method,
+                                edit_note,
+                                edit_reason,
+                            )
+                        except (ValueError, PermissionError) as error:
+                            st.error(str(error))
+                        else:
+                            st.session_state["owner_flash"] = (
+                                f"Detail pesanan {selected_order['kode']} "
+                                "berhasil diperbarui."
+                            )
+                            st.rerun()
+                else:
+                    st.info("Tidak ada pesanan aktif untuk diubah.")
+
+        with st.expander("Cetak atau unduh nota"):
+            receipt_options = {order["kode"]: order for order in orders}
+            receipt_code = st.selectbox(
+                "Pilih nomor pesanan",
+                list(receipt_options),
+                key="receipt_order_select",
+            )
+            if st.button("Tampilkan nota", key="show_order_receipt"):
+                st.session_state["staff_receipt_kode"] = receipt_code
+
+        selected_receipt = st.session_state.get("staff_receipt_kode")
+        if selected_receipt in {order["kode"] for order in orders}:
+            if st.button("Tutup nota", key="close_order_receipt"):
+                st.session_state.pop("staff_receipt_kode", None)
+                st.rerun()
+            render_struk(selected_receipt)
+
+    if rbac.has_permission(user["role"], "manage_services"):
+        render_service_management(user)
+
+
+def render_service_management(user):
+    rbac.require_permission(user["role"], "manage_services")
     with st.expander("Kelola tarif layanan"):
         st.caption("Perubahan tarif hanya berlaku untuk pesanan baru.")
         layanan_list = get_layanan()
@@ -914,21 +1451,214 @@ def render_dashboard():
                 perubahan.append((harga, durasi, layanan["id"]))
 
             if st.form_submit_button("Simpan tarif", type="primary"):
+                rbac.require_permission(user["role"], "manage_services")
                 conn = get_conn()
                 try:
-                    conn.executemany(
-                        """
-                        UPDATE layanan
-                        SET harga_per_kg = ?, durasi_hari = ?
-                        WHERE id = ?
-                        """,
-                        perubahan,
-                    )
-                    conn.commit()
+                    with conn:
+                        conn.executemany(
+                            """
+                            UPDATE layanan
+                            SET harga_per_kg = ?, durasi_hari = ?
+                            WHERE id = ?
+                            """,
+                            perubahan,
+                        )
+                        rbac.log_action(
+                            conn, user["id"], "services_updated"
+                        )
                 finally:
                     conn.close()
                 st.session_state["owner_flash"] = "Tarif layanan berhasil diperbarui."
                 st.rerun()
+
+
+def render_staff_management(user):
+    rbac.require_permission(user["role"], "manage_staff")
+    with st.expander("Kelola akun Petugas"):
+        with st.form("create_staff_form"):
+            username = st.text_input("Username Petugas baru")
+            display_name = st.text_input("Nama Petugas")
+            password = st.text_input(
+                "Kata sandi awal (minimal 12 karakter)", type="password"
+            )
+            create_staff = st.form_submit_button(
+                "Buat akun Petugas", type="primary"
+            )
+        if create_staff:
+            conn = get_conn()
+            try:
+                with conn:
+                    staff_id = rbac.create_petugas(
+                        conn,
+                        user["role"],
+                        username,
+                        display_name,
+                        password,
+                    )
+                    rbac.log_action(
+                        conn, user["id"], "staff_created", staff_id
+                    )
+            except (ValueError, PermissionError, sqlite3.IntegrityError) as error:
+                st.error(
+                    str(error)
+                    if not isinstance(error, sqlite3.IntegrityError)
+                    else "Username sudah digunakan."
+                )
+            else:
+                st.success("Akun Petugas berhasil dibuat.")
+                st.rerun()
+            finally:
+                conn.close()
+
+        conn = get_conn()
+        try:
+            staff_accounts = [
+                dict(account)
+                for account in rbac.list_users(conn)
+                if account["role"] == rbac.ROLE_PETUGAS
+            ]
+        finally:
+            conn.close()
+        if not staff_accounts:
+            st.info("Belum ada akun Petugas.")
+        else:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Nama": account["display_name"],
+                            "Username": account["username"],
+                            "Status": (
+                                "Aktif" if account["is_active"] else "Nonaktif"
+                            ),
+                        }
+                        for account in staff_accounts
+                    ]
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+            active_accounts = [
+                account for account in staff_accounts if account["is_active"]
+            ]
+            inactive_accounts = [
+                account for account in staff_accounts if not account["is_active"]
+            ]
+            accounts_to_change = active_accounts or inactive_accounts
+            selected_account = st.selectbox(
+                "Pilih akun Petugas",
+                accounts_to_change,
+                format_func=lambda account: (
+                    f"{account['display_name']} ({account['username']})"
+                ),
+                key="staff_account_to_change",
+            )
+            activate = not bool(selected_account["is_active"])
+            action_label = "Aktifkan" if activate else "Nonaktifkan"
+            if st.button(
+                f"{action_label} akun Petugas",
+                key="change_staff_active",
+            ):
+                conn = get_conn()
+                try:
+                    with conn:
+                        rbac.set_petugas_active(
+                            conn,
+                            user["role"],
+                            selected_account["id"],
+                            activate,
+                        )
+                        rbac.log_action(
+                            conn,
+                            user["id"],
+                            "staff_activated" if activate else "staff_deactivated",
+                            selected_account["id"],
+                        )
+                except (ValueError, PermissionError) as error:
+                    st.error(str(error))
+                else:
+                    st.rerun()
+                finally:
+                    conn.close()
+
+
+def render_audit_history(user):
+    if not rbac.has_permission(user["role"], "manage_staff"):
+        return
+    with st.expander("Riwayat perubahan"):
+        conn = get_conn()
+        try:
+            rows = conn.execute(
+                """
+                SELECT a.created_at, u.display_name, u.role,
+                       a.action, a.entity_id, a.reason
+                FROM audit_log a
+                JOIN users u ON u.id = a.actor_id
+                ORDER BY a.id DESC
+                LIMIT 100
+                """
+            ).fetchall()
+        finally:
+            conn.close()
+        if not rows:
+            st.info("Belum ada aktivitas yang dicatat.")
+            return
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Waktu": waktu_indo(row["created_at"]),
+                        "Pengguna": f"{row['display_name']} ({row['role']})",
+                        "Tindakan": row["action"],
+                        "Pesanan/akun": row["entity_id"],
+                        "Alasan": row["reason"],
+                    }
+                    for row in rows
+                ]
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+
+
+def render_change_password(user):
+    with st.expander("Ganti kata sandi"):
+        with st.form("change_own_password_form"):
+            current_password = st.text_input(
+                "Kata sandi saat ini", type="password"
+            )
+            new_password = st.text_input(
+                "Kata sandi baru (minimal 12 karakter)", type="password"
+            )
+            confirm_password = st.text_input(
+                "Ulangi kata sandi baru", type="password"
+            )
+            change_password = st.form_submit_button(
+                "Simpan kata sandi", type="primary"
+            )
+        if change_password:
+            if new_password != confirm_password:
+                st.error("Kata sandi baru dan konfirmasi tidak sama.")
+                return
+            conn = get_conn()
+            try:
+                rbac.change_own_password(
+                    conn,
+                    user["role"],
+                    user["id"],
+                    current_password,
+                    new_password,
+                )
+            except (ValueError, PermissionError) as error:
+                st.error(str(error))
+            else:
+                st.success(
+                    "Kata sandi berhasil diganti. Silakan masuk kembali."
+                )
+                st.session_state.pop("auth_user_id", None)
+                st.rerun()
+            finally:
+                conn.close()
 
 
 def render_pesanan_baru():
