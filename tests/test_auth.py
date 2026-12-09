@@ -3,13 +3,17 @@ import unittest
 
 from auth import (
     ROLE_KEPALA,
+    ROLE_END_USER,
     ROLE_OWNER,
     ROLE_PETUGAS,
     LEGACY_OWNER_PASSWORD,
     authenticate_user,
+    authenticate_customer,
     change_own_password,
     create_initial_accounts,
+    create_new_customer_account,
     create_petugas,
+    create_verified_customer_account,
     has_permission,
     initialize_auth_schema,
     set_petugas_active,
@@ -21,6 +25,18 @@ class AuthenticationTests(unittest.TestCase):
     def empty_connection():
         connection = sqlite3.connect(":memory:")
         connection.row_factory = sqlite3.Row
+        connection.execute(
+            """
+            CREATE TABLE pelanggan (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nama TEXT NOT NULL,
+                telepon TEXT NOT NULL UNIQUE,
+                alamat TEXT NOT NULL,
+                jenis TEXT NOT NULL,
+                dibuat_pada TEXT NOT NULL
+            )
+            """
+        )
         initialize_auth_schema(connection)
         return connection
 
@@ -54,6 +70,91 @@ class AuthenticationTests(unittest.TestCase):
         self.assertFalse(has_permission(ROLE_KEPALA, "view_owner_dashboard"))
         self.assertTrue(has_permission(ROLE_OWNER, "view_owner_dashboard"))
         self.assertFalse(has_permission(ROLE_OWNER, "view_orders"))
+        self.assertTrue(has_permission(ROLE_END_USER, "view_own_history"))
+        self.assertFalse(has_permission(ROLE_END_USER, "view_orders"))
+        self.assertFalse(has_permission(ROLE_PETUGAS, "manage_financial_inputs"))
+
+    def test_customer_registration_and_login_use_customer_identity(self):
+        account_id = create_new_customer_account(
+            self.connection,
+            "Pelanggan Baru",
+            "+62 812-3456-7890",
+            "Alamat pelanggan",
+            "Umum",
+            "customer-passphrase",
+        )
+        customer = authenticate_customer(
+            self.connection, "081234567890", "customer-passphrase"
+        )
+        self.assertEqual(customer["id"], account_id)
+        self.assertEqual(customer["role"], ROLE_END_USER)
+        self.assertEqual(customer["phone"], "081234567890")
+
+    def test_customer_cannot_claim_existing_customer_record(self):
+        self.connection.execute(
+            """
+            INSERT INTO pelanggan (nama, telepon, alamat, jenis, dibuat_pada)
+            VALUES ('Pelanggan Lama', '081234567890', 'Alamat', 'Umum', '2026-01-01')
+            """
+        )
+        self.connection.commit()
+        with self.assertRaisesRegex(ValueError, "Minta Kepala"):
+            create_new_customer_account(
+                self.connection,
+                "Nama lain",
+                "081234567890",
+                "Alamat",
+                "Umum",
+                "customer-passphrase",
+            )
+
+    def test_head_can_link_legacy_customer_with_password_reset_required(self):
+        customer_id = self.connection.execute(
+            """
+            INSERT INTO pelanggan (nama, telepon, alamat, jenis, dibuat_pada)
+            VALUES ('Pelanggan Lama', '081234567890', 'Alamat', 'Umum', '2026-01-01')
+            """
+        ).lastrowid
+        account_id = create_verified_customer_account(
+            self.connection,
+            ROLE_KEPALA,
+            customer_id,
+            "temporary-passphrase",
+        )
+        customer = authenticate_customer(
+            self.connection, "081234567890", "temporary-passphrase"
+        )
+        self.assertEqual(customer["id"], account_id)
+        self.assertTrue(customer["must_change_password"])
+
+    def test_customer_can_change_own_password(self):
+        account_id = create_new_customer_account(
+            self.connection,
+            "Pelanggan",
+            "081234567890",
+            "Alamat",
+            "Umum",
+            "customer-passphrase",
+        )
+        change_own_password(
+            self.connection,
+            ROLE_END_USER,
+            account_id,
+            "customer-passphrase",
+            "customer-new-passphrase",
+            account_type="customer",
+        )
+        self.assertIsNone(
+            authenticate_customer(
+                self.connection, "081234567890", "customer-passphrase"
+            )
+        )
+        self.assertEqual(
+            authenticate_customer(
+                self.connection, "081234567890", "customer-new-passphrase"
+            )["id"],
+            account_id,
+        )
 
     def test_bootstrap_accounts_authenticate_by_role(self):
         owner = authenticate_user(

@@ -12,6 +12,7 @@ from xml.sax.saxutils import escape
 import pandas as pd
 import streamlit as st
 import auth as rbac
+import analytics as business_analytics
 from streamlit.errors import StreamlitSecretNotFoundError
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
@@ -35,6 +36,14 @@ STATUS_PESANAN = ["Baru", "Dicuci", "Siap diambil", "Sudah diambil", "Dibatalkan
 STATUS_BAYAR = ["Belum bayar", "Lunas"]
 METODE_BAYAR = ["Cash", "QRIS"]
 JENIS_PELANGGAN = ["Umum", "Mahasiswa", "Pelajar", "Karyawan"]
+KATEGORI_BIAYA = [
+    "Bahan pencuci",
+    "Listrik dan air",
+    "Tenaga kerja",
+    "Antar-jemput",
+    "Perawatan mesin",
+    "Operasional lain",
+]
 BULAN = [
     "Jan", "Feb", "Mar", "Apr", "Mei", "Jun",
     "Jul", "Agu", "Sep", "Okt", "Nov", "Des",
@@ -263,16 +272,25 @@ def get_layanan():
 
 
 def get_signed_in_user():
-    user_id = st.session_state.get("auth_user_id")
-    if user_id is None:
-        return None
     conn = get_conn()
     try:
-        user = rbac.get_active_user(conn, user_id)
+        user_id = st.session_state.get("auth_user_id")
+        if user_id is not None:
+            user = rbac.get_active_user(conn, user_id)
+            if user is None:
+                st.session_state.pop("auth_user_id", None)
+            else:
+                user["account_type"] = "staff"
+            return user
+
+        customer_id = st.session_state.get("customer_account_id")
+        if customer_id is None:
+            return None
+        user = rbac.get_active_customer_account(conn, customer_id)
     finally:
         conn.close()
     if user is None:
-        st.session_state.pop("auth_user_id", None)
+        st.session_state.pop("customer_account_id", None)
     return user
 
 
@@ -326,6 +344,252 @@ def get_owner_summary():
     finally:
         conn.close()
     return summary, services
+
+
+def get_customer_details(customer_id):
+    conn = get_conn()
+    try:
+        return conn.execute(
+            "SELECT * FROM pelanggan WHERE id = ?", (customer_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def get_customer_orders(customer_id):
+    conn = get_conn()
+    try:
+        return conn.execute(
+            """
+            SELECT p.kode, p.tanggal_masuk, p.estimasi_selesai,
+                   services.daftar_layanan, p.berat, p.total, p.status_pesanan,
+                   p.status_bayar, p.metode_bayar
+            FROM pesanan p
+            JOIN (
+                SELECT d.pesanan_id, GROUP_CONCAT(l.nama, ', ') AS daftar_layanan
+                FROM detail_pesanan d
+                JOIN layanan l ON l.id = d.layanan_id
+                GROUP BY d.pesanan_id
+            ) services ON services.pesanan_id = p.id
+            WHERE p.pelanggan_id = ?
+            ORDER BY p.id DESC
+            """,
+            (customer_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_owner_analytics_data(months):
+    month_list = business_analytics.previous_months(months)
+    if not month_list:
+        return month_list, [], [], []
+    conn = get_conn()
+    try:
+        orders = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT substr(p.tanggal_masuk, 1, 7) AS month,
+                       p.id AS order_id,
+                       p.tanggal_masuk AS order_date,
+                       p.total,
+                       p.status_bayar = 'Lunas' AS paid,
+                       p.status_pesanan = 'Dibatalkan' AS cancelled,
+                       p.pelanggan_id AS customer_id,
+                       (CAST(strftime('%w', p.tanggal_masuk) AS INTEGER) + 6) % 7
+                           AS weekday
+                FROM pesanan p
+                WHERE substr(p.tanggal_masuk, 1, 7) BETWEEN ? AND ?
+                """,
+                (month_list[0], month_list[-1]),
+            )
+        ]
+        service_orders = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT substr(p.tanggal_masuk, 1, 7) AS month,
+                       p.id AS order_id,
+                       p.status_pesanan = 'Dibatalkan' AS cancelled,
+                       p.status_bayar = 'Lunas' AS paid,
+                       p.pelanggan_id AS customer_id,
+                       l.nama AS service,
+                       ROUND(d.harga_per_kg * p.berat) AS total
+                FROM pesanan p
+                JOIN detail_pesanan d ON d.pesanan_id = p.id
+                JOIN layanan l ON l.id = d.layanan_id
+                WHERE substr(p.tanggal_masuk, 1, 7) BETWEEN ? AND ?
+                """,
+                (month_list[0], month_list[-1]),
+            )
+        ]
+        costs = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT period, category, amount
+                FROM monthly_operating_costs
+                WHERE period BETWEEN ? AND ?
+                """,
+                (month_list[0], month_list[-1]),
+            )
+        ]
+        targets = [
+            dict(row)
+            for row in conn.execute(
+                """
+                SELECT period, revenue_target, profit_target
+                FROM monthly_targets
+                WHERE period BETWEEN ? AND ?
+                """,
+                (month_list[0], month_list[-1]),
+            )
+        ]
+    finally:
+        conn.close()
+    return month_list, orders, service_orders, costs, targets
+
+
+def add_operating_cost(user, period, category, amount, description):
+    rbac.require_permission(user["role"], "manage_financial_inputs")
+    if category not in KATEGORI_BIAYA:
+        raise ValueError("Kategori biaya tidak valid.")
+    if amount <= 0:
+        raise ValueError("Jumlah biaya harus lebih besar dari 0.")
+    if not description.strip():
+        raise ValueError("Keterangan biaya wajib diisi.")
+    try:
+        date.fromisoformat(f"{period}-01")
+    except ValueError as error:
+        raise ValueError("Pilih bulan biaya yang valid.") from error
+    conn = get_conn()
+    try:
+        with conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO monthly_operating_costs (
+                    period, category, amount, description, created_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    period,
+                    category,
+                    amount,
+                    description.strip(),
+                    user["id"],
+                    datetime.now().isoformat(timespec="seconds"),
+                ),
+            )
+            rbac.log_action(
+                conn, user["id"], "operating_cost_added", cursor.lastrowid,
+                f"{period}: {category} · {description.strip()}",
+            )
+    finally:
+        conn.close()
+
+
+def save_monthly_targets(user, period, revenue_target, profit_target):
+    rbac.require_permission(user["role"], "manage_financial_inputs")
+    if revenue_target < 0 or profit_target < 0:
+        raise ValueError("Target tidak boleh negatif.")
+    try:
+        date.fromisoformat(f"{period}-01")
+    except ValueError as error:
+        raise ValueError("Pilih bulan target yang valid.") from error
+    conn = get_conn()
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO monthly_targets (
+                    period, revenue_target, profit_target, updated_by, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(period) DO UPDATE SET
+                    revenue_target = excluded.revenue_target,
+                    profit_target = excluded.profit_target,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    period,
+                    revenue_target,
+                    profit_target,
+                    user["id"],
+                    datetime.now().isoformat(timespec="seconds"),
+                ),
+            )
+            rbac.log_action(
+                conn,
+                user["id"],
+                "monthly_targets_updated",
+                period,
+                "Target omzet dan laba diperbarui.",
+            )
+    finally:
+        conn.close()
+
+
+def delete_operating_cost(user, cost_id, reason):
+    rbac.require_permission(user["role"], "manage_financial_inputs")
+    if not reason.strip():
+        raise ValueError("Alasan penghapusan biaya wajib diisi.")
+    conn = get_conn()
+    try:
+        with conn:
+            cursor = conn.execute(
+                "DELETE FROM monthly_operating_costs WHERE id = ?",
+                (cost_id,),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Catatan biaya tidak ditemukan.")
+            rbac.log_action(
+                conn, user["id"], "operating_cost_deleted", cost_id, reason
+            )
+    finally:
+        conn.close()
+
+
+def get_operating_costs(period=None):
+    conn = get_conn()
+    try:
+        if period:
+            rows = conn.execute(
+                """
+                SELECT id, period, category, amount, description
+                FROM monthly_operating_costs
+                WHERE period = ?
+                ORDER BY id DESC
+                """,
+                (period,),
+            )
+        else:
+            rows = conn.execute(
+                """
+                SELECT id, period, category, amount, description
+                FROM monthly_operating_costs
+                ORDER BY period DESC, id DESC
+                LIMIT 100
+                """
+            )
+        return [dict(row) for row in rows.fetchall()]
+    finally:
+        conn.close()
+
+
+def get_monthly_targets(period):
+    conn = get_conn()
+    try:
+        return conn.execute(
+            """
+            SELECT period, revenue_target, profit_target
+            FROM monthly_targets
+            WHERE period = ?
+            """,
+            (period,),
+        ).fetchone()
+    finally:
+        conn.close()
 
 
 def save_order_status(order, status, payment_status, user, reason=""):
@@ -556,6 +820,7 @@ def simpan_pesanan(
     metode_bayar,
     sudah_bayar,
     catatan,
+    authenticated_customer_id=None,
 ):
     """Simpan pelanggan, pesanan, dan rincian layanan. Mengembalikan kode pesanan."""
     sekarang = datetime.now().replace(microsecond=0)
@@ -573,11 +838,32 @@ def simpan_pesanan(
     conn = get_conn()
     try:
         cur = conn.cursor()
+        account = None
+        if authenticated_customer_id is not None:
+            account = cur.execute(
+                """
+                SELECT ca.customer_id, p.telepon
+                FROM customer_accounts ca
+                JOIN pelanggan p ON p.id = ca.customer_id
+                WHERE ca.id = ? AND ca.is_active = 1
+                """,
+                (authenticated_customer_id,),
+            ).fetchone()
+            if account is None:
+                raise PermissionError("Akun pelanggan tidak aktif.")
+            if normalisasi_telepon(telepon) != account["telepon"]:
+                raise PermissionError(
+                    "Pesanan tidak sesuai dengan identitas akun pelanggan."
+                )
+            sudah_bayar = False
+
         pelanggan = cur.execute(
             "SELECT id FROM pelanggan WHERE telepon = ?", (telepon,)
         ).fetchone()
 
-        if pelanggan:
+        if account is not None:
+            pelanggan_id = account["customer_id"]
+        elif pelanggan:
             pelanggan_id = pelanggan["id"]
             cur.execute(
                 "UPDATE pelanggan SET nama = ?, alamat = ?, jenis = ? WHERE id = ?",
@@ -1010,6 +1296,7 @@ def render_dashboard():
     st.caption(f"Masuk sebagai **{user['display_name']} · {user['role']}**")
     if st.button("Keluar dari dashboard", key="user_logout"):
         st.session_state.pop("auth_user_id", None)
+        st.session_state.pop("customer_account_id", None)
         st.rerun()
 
     if st.session_state.get("owner_flash"):
@@ -1023,6 +1310,14 @@ def render_dashboard():
         render_change_password(user)
         return
 
+    if user["role"] == rbac.ROLE_END_USER:
+        if user.get("must_change_password"):
+            st.warning("Silakan ganti kata sandi sementara sebelum melanjutkan.")
+            render_change_password(user)
+            return
+        render_customer_dashboard(user)
+        return
+
     if not rbac.has_permission(user["role"], "view_orders"):
         st.error("Akun ini tidak memiliki akses operasional.")
         return
@@ -1030,6 +1325,8 @@ def render_dashboard():
     render_operational_dashboard(user)
     if rbac.has_permission(user["role"], "manage_staff"):
         render_staff_management(user)
+        render_customer_account_management(user)
+        render_financial_input_management(user)
         render_audit_history(user)
     if rbac.has_permission(user["role"], "change_password"):
         render_change_password(user)
@@ -1077,6 +1374,218 @@ def render_owner_dashboard(user):
         c4.caption(
             f"{least_count} pesanan · berlaku untuk seluruh data"
         )
+
+    st.divider()
+    render_owner_analytics(user)
+
+
+def render_owner_analytics(user):
+    rbac.require_permission(user["role"], "view_owner_dashboard")
+    st.markdown("### Tren dan indikator usaha")
+    controls = st.columns([1, 1, 2])
+    months_count = controls[0].selectbox(
+        "Rentang tren",
+        [6, 12],
+        format_func=lambda value: f"{value} bulan terakhir",
+        key="owner_trend_months",
+    )
+    use_demo = controls[1].checkbox(
+        "Simulasi data contoh",
+        value=False,
+        help="Data simulasi hanya untuk tampilan dan tidak disimpan ke database.",
+        key="owner_demo_data",
+    )
+    if use_demo:
+        orders, costs, targets = business_analytics.make_demo_data()
+        service_orders = orders
+        st.info("Menampilkan data simulasi. Data nyata tidak diubah.")
+    else:
+        month_list, orders, service_orders, costs, targets = (
+            get_owner_analytics_data(months_count)
+        )
+
+    month_list = business_analytics.previous_months(months_count)
+    if not orders and not use_demo:
+        st.info(
+            "Belum ada data pesanan pada rentang ini. Kepala dapat mencatat "
+            "target dan biaya di dashboard operasional."
+        )
+    monthly = business_analytics.build_monthly_analytics(
+        month_list, orders, costs, targets
+    )
+    if monthly.empty:
+        st.info("Belum ada data untuk ditampilkan.")
+        return
+
+    current_period = monthly.iloc[-1]
+    today = date.today()
+    week_start = today - timedelta(days=6)
+    today_orders = [
+        order
+        for order in orders
+        if order["paid"]
+        and not order["cancelled"]
+        and order.get("order_date") == today.isoformat()
+    ]
+    week_orders = [
+        order
+        for order in orders
+        if order["paid"]
+        and not order["cancelled"]
+        and week_start.isoformat() <= order.get("order_date", "") <= today.isoformat()
+    ]
+    metrics = st.columns(4)
+    metrics[0].metric(
+        "Omzet lunas hari ini",
+        rupiah(sum(order["total"] for order in today_orders)),
+        f"{len(today_orders)} pesanan",
+    )
+    metrics[1].metric(
+        "Omzet lunas 7 hari",
+        rupiah(sum(order["total"] for order in week_orders)),
+        f"{len(week_orders)} pesanan",
+    )
+    metrics[2].metric(
+        "Omzet lunas bulan ini", rupiah(current_period["Omzet lunas"])
+    )
+    if pd.isna(current_period["Laba setelah biaya tercatat"]):
+        metrics[3].metric("Laba tercatat bulan ini", "Belum tersedia")
+        metrics[3].caption("Belum ada biaya tercatat untuk bulan ini.")
+    else:
+        metrics[3].metric(
+            "Estimasi laba setelah biaya",
+            rupiah(current_period["Laba setelah biaya tercatat"]),
+        )
+        metrics[3].caption("Omzet lunas dikurangi biaya yang sudah dicatat.")
+    if pd.isna(current_period["Target laba"]):
+        st.caption("Target laba bulan ini belum diatur.")
+    elif pd.isna(current_period["Laba setelah biaya tercatat"]):
+        st.caption(
+            f"Target laba bulan ini: {rupiah(current_period['Target laba'])}; "
+            "capaian belum dapat dihitung tanpa catatan biaya."
+        )
+    elif current_period["Target laba"]:
+        profit_progress = (
+            current_period["Laba setelah biaya tercatat"]
+            / current_period["Target laba"]
+        )
+        st.caption(
+            f"Capaian target laba: {profit_progress:.0%} "
+            f"(target {rupiah(current_period['Target laba'])})."
+        )
+    else:
+        st.caption("Target laba bulan ini adalah Rp0.")
+    if pd.isna(current_period["Target omzet"]):
+        st.caption("Target omzet bulan ini belum diatur.")
+    elif current_period["Target omzet"]:
+        progress = current_period["Omzet lunas"] / current_period["Target omzet"]
+        st.progress(
+            min(float(progress), 1.0),
+            text=f"Capaian target omzet: {progress:.0%}",
+        )
+    else:
+        st.caption("Target omzet bulan ini adalah Rp0.")
+
+    st.markdown("#### Tren omzet dan biaya")
+    chart = monthly.set_index("Bulan")[
+        ["Omzet lunas", "Biaya tercatat", "Target omzet"]
+    ]
+    st.line_chart(
+        chart,
+        y_label="Rupiah",
+        color=["#1677a8", "#e79b38", "#17b6b0"],
+    )
+    st.caption(
+        "Laba adalah estimasi berdasarkan biaya yang sudah dicatat; "
+        "kelengkapan biaya belum dapat dipastikan oleh sistem."
+    )
+    st.dataframe(
+        monthly,
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "Omzet lunas": st.column_config.NumberColumn(format="Rp %d"),
+            "Biaya tercatat": st.column_config.NumberColumn(format="Rp %d"),
+            "Laba setelah biaya tercatat": st.column_config.NumberColumn(
+                format="Rp %d"
+            ),
+            "Target omzet": st.column_config.NumberColumn(format="Rp %d"),
+            "Target laba": st.column_config.NumberColumn(format="Rp %d"),
+        },
+    )
+
+    st.markdown("#### Layanan dan pelanggan")
+    service_summary = {}
+    for order in service_orders:
+        if order.get("cancelled"):
+            continue
+        summary = service_summary.setdefault(
+            order["service"], {"order_ids": set(), "revenue": 0}
+        )
+        summary["order_ids"].add(order.get("order_id"))
+        if order.get("paid"):
+            summary["revenue"] += int(
+                order.get("service_revenue", order["total"])
+            )
+    service_table = pd.DataFrame(
+        [
+            {
+                "Layanan": service["nama"],
+                "Jumlah pesanan": len(
+                    service_summary.get(service["nama"], {}).get("order_ids", set())
+                ),
+                "Omzet lunas": service_summary.get(
+                    service["nama"], {}
+                ).get("revenue", 0),
+            }
+            for service in get_layanan()
+        ]
+    ).sort_values(
+        ["Jumlah pesanan", "Layanan"],
+        ascending=[False, True],
+        ignore_index=True,
+    )
+    left, right = st.columns([1.2, 1])
+    with left:
+        st.caption("Peringkat berdasarkan jumlah pesanan, bukan berat cucian.")
+        st.dataframe(
+            service_table.head(5),
+            hide_index=True,
+            width="stretch",
+            column_config={
+                "Omzet lunas": st.column_config.NumberColumn(format="Rp %d")
+            },
+        )
+        if not service_table.empty:
+            top = service_table.iloc[0]
+            least = service_table.iloc[-1]
+            st.write(
+                f"**Terlaris:** {top['Layanan']} "
+                f"({int(top['Jumlah pesanan'])} pesanan)"
+            )
+            st.write(
+                f"**Paling sedikit:** {least['Layanan']} "
+                f"({int(least['Jumlah pesanan'])} pesanan)"
+            )
+    with right:
+        insights = business_analytics.customer_and_workload_insights(orders)
+        st.metric(
+            "Pelanggan berulang",
+            f"{insights['repeat_rate']:.0%}",
+            help=(
+                f"{insights['returning_customers']} dari "
+                f"{insights['unique_customers']} pelanggan melakukan lebih "
+                "dari satu pesanan pada rentang terpilih."
+            ),
+        )
+        if insights["busiest_weekday"] is None:
+            st.info("Belum ada data hari pesanan tersibuk.")
+        else:
+            st.metric(
+                "Hari pesanan tersibuk",
+                insights["busiest_weekday"],
+                f"{insights['busiest_weekday_orders']} pesanan",
+            )
 
 
 def render_operational_dashboard(user):
@@ -1582,6 +2091,199 @@ def render_staff_management(user):
                     conn.close()
 
 
+def render_customer_account_management(user):
+    rbac.require_permission(user["role"], "manage_customer_accounts")
+    with st.expander("Tautkan akun pelanggan lama"):
+        st.caption(
+            "Gunakan hanya setelah Kepala memverifikasi identitas pelanggan. "
+            "Berikan kata sandi sementara kepada pelanggan secara langsung."
+        )
+        conn = get_conn()
+        try:
+            unlinked = [
+                dict(row) for row in rbac.list_unlinked_customers(conn)
+            ]
+        finally:
+            conn.close()
+        if not unlinked:
+            st.info("Tidak ada pelanggan lama yang belum memiliki akun.")
+            return
+        with st.form("verified_customer_account_form"):
+            customer = st.selectbox(
+                "Pelanggan terverifikasi",
+                unlinked,
+                format_func=lambda item: (
+                    f"{item['nama']} · {item['telepon']}"
+                ),
+            )
+            temporary_password = st.text_input(
+                "Kata sandi sementara (minimal 12 karakter)",
+                type="password",
+            )
+            verified = st.checkbox(
+                "Saya telah memverifikasi identitas pelanggan ini."
+            )
+            submitted = st.form_submit_button(
+                "Buat akun sementara", type="primary"
+            )
+        if submitted:
+            if not verified:
+                st.error("Verifikasi identitas pelanggan wajib dikonfirmasi.")
+                return
+            conn = get_conn()
+            try:
+                with conn:
+                    account_id = rbac.create_verified_customer_account(
+                        conn,
+                        user["role"],
+                        customer["id"],
+                        temporary_password,
+                    )
+                    rbac.log_action(
+                        conn,
+                        user["id"],
+                        "verified_customer_account_created",
+                        account_id,
+                        f"Pelanggan ID {customer['id']} diverifikasi.",
+                    )
+            except (ValueError, PermissionError, sqlite3.IntegrityError) as error:
+                st.error(
+                    str(error)
+                    if not isinstance(error, sqlite3.IntegrityError)
+                    else "Pelanggan ini sudah memiliki akun."
+                )
+            else:
+                st.success(
+                    "Akun dibuat. Berikan nomor telepon terdaftar dan kata "
+                    "sandi sementara kepada pelanggan."
+                )
+                st.rerun()
+            finally:
+                conn.close()
+
+
+def render_financial_input_management(user):
+    rbac.require_permission(user["role"], "manage_financial_inputs")
+    st.markdown("### Input biaya dan target bulanan")
+    st.caption(
+        "Data ini dipakai untuk estimasi kinerja Owner. Catat seluruh biaya "
+        "yang relevan; sistem tidak dapat memastikan kelengkapan pencatatan."
+    )
+    cost_tab, target_tab, history_tab = st.tabs(
+        ["Catat biaya", "Atur target", "Riwayat biaya"]
+    )
+    with cost_tab:
+        with st.form("operating_cost_form"):
+            cost_month = st.date_input(
+                "Bulan biaya",
+                value=date.today().replace(day=1),
+                key="operating_cost_month",
+            )
+            category = st.selectbox("Kategori", KATEGORI_BIAYA)
+            amount = st.number_input(
+                "Jumlah biaya (Rp)", min_value=1, step=10_000
+            )
+            description = st.text_input(
+                "Keterangan biaya",
+                placeholder="Contoh: tagihan listrik bulan berjalan",
+            )
+            submitted = st.form_submit_button("Simpan biaya", type="primary")
+        if submitted:
+            try:
+                add_operating_cost(
+                    user,
+                    cost_month.strftime("%Y-%m"),
+                    category,
+                    int(amount),
+                    description,
+                )
+            except (ValueError, PermissionError) as error:
+                st.error(str(error))
+            else:
+                st.success("Biaya berhasil dicatat.")
+                st.rerun()
+    with target_tab:
+        target_month = st.date_input(
+            "Bulan target",
+            value=date.today().replace(day=1),
+            key="monthly_target_month",
+        )
+        period = target_month.strftime("%Y-%m")
+        existing_target = get_monthly_targets(period)
+        default_revenue = (
+            int(existing_target["revenue_target"]) if existing_target else 0
+        )
+        default_profit = (
+            int(existing_target["profit_target"]) if existing_target else 0
+        )
+        with st.form(f"monthly_target_form_{period}"):
+            revenue_target = st.number_input(
+                "Target omzet (Rp)",
+                min_value=0,
+                step=50_000,
+                value=default_revenue,
+            )
+            profit_target = st.number_input(
+                "Target laba (Rp)",
+                min_value=0,
+                step=50_000,
+                value=default_profit,
+            )
+            submitted = st.form_submit_button("Simpan target", type="primary")
+        if submitted:
+            try:
+                save_monthly_targets(
+                    user,
+                    period,
+                    int(revenue_target),
+                    int(profit_target),
+                )
+            except (ValueError, PermissionError) as error:
+                st.error(str(error))
+            else:
+                st.success(f"Target {period} berhasil disimpan.")
+                st.rerun()
+    with history_tab:
+        costs = get_operating_costs()
+        if not costs:
+            st.info("Belum ada biaya operasional yang dicatat.")
+            return
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Bulan": row["period"],
+                        "Kategori": row["category"],
+                        "Jumlah": rupiah(row["amount"]),
+                        "Keterangan": row["description"],
+                    }
+                    for row in costs
+                ]
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+        with st.form("delete_operating_cost_form"):
+            selected = st.selectbox(
+                "Pilih catatan yang akan dihapus",
+                costs,
+                format_func=lambda row: (
+                    f"{row['period']} · {row['category']} · "
+                    f"{rupiah(row['amount'])} · {row['description']}"
+                ),
+            )
+            reason = st.text_input("Alasan penghapusan wajib diisi")
+            submitted = st.form_submit_button("Hapus catatan biaya")
+        if submitted:
+            try:
+                delete_operating_cost(user, selected["id"], reason)
+            except (ValueError, PermissionError) as error:
+                st.error(str(error))
+            else:
+                st.success("Catatan biaya dihapus dan tercatat pada riwayat.")
+                st.rerun()
+
+
 def render_audit_history(user):
     if not rbac.has_permission(user["role"], "manage_staff"):
         return
@@ -1648,6 +2350,7 @@ def render_change_password(user):
                     user["id"],
                     current_password,
                     new_password,
+                    account_type=user.get("account_type", "staff"),
                 )
             except (ValueError, PermissionError) as error:
                 st.error(str(error))
@@ -1656,12 +2359,171 @@ def render_change_password(user):
                     "Kata sandi berhasil diganti. Silakan masuk kembali."
                 )
                 st.session_state.pop("auth_user_id", None)
+                st.session_state.pop("customer_account_id", None)
                 st.rerun()
             finally:
                 conn.close()
 
 
-def render_pesanan_baru():
+def render_customer_access():
+    login_tab, register_tab = st.tabs(["Masuk pelanggan", "Daftar akun"])
+    with login_tab:
+        with st.form("customer_login_form"):
+            phone = st.text_input("Nomor telepon terdaftar", key="customer_login_phone")
+            password = st.text_input(
+                "Kata sandi pelanggan", type="password", key="customer_login_password"
+            )
+            submitted = st.form_submit_button("Masuk", type="primary")
+        if submitted:
+            conn = get_conn()
+            try:
+                customer = rbac.authenticate_customer(
+                    conn, normalisasi_telepon(phone), password
+                )
+            finally:
+                conn.close()
+            if customer is None:
+                st.error("Nomor telepon atau kata sandi salah.")
+            else:
+                st.session_state.pop("auth_user_id", None)
+                st.session_state["customer_account_id"] = customer["id"]
+                st.rerun()
+
+    with register_tab:
+        st.caption(
+            "Pelanggan baru dapat membuat akun. Jika nomor Anda sudah pernah "
+            "dicatat di Wash&Co, minta Kepala memverifikasi dan menautkan akun."
+        )
+        with st.form("customer_registration_form"):
+            display_name = st.text_input("Nama lengkap", key="register_customer_name")
+            phone = st.text_input(
+                "Nomor telepon / WhatsApp",
+                key="register_customer_phone",
+            )
+            address = st.text_area("Alamat", key="register_customer_address")
+            customer_type = st.selectbox(
+                "Jenis pelanggan",
+                JENIS_PELANGGAN,
+                key="register_customer_type",
+            )
+            password = st.text_input(
+                "Kata sandi (minimal 12 karakter)",
+                type="password",
+                key="register_customer_password",
+            )
+            confirm = st.text_input(
+                "Ulangi kata sandi",
+                type="password",
+                key="register_customer_confirm",
+            )
+            submitted = st.form_submit_button("Buat akun", type="primary")
+        if submitted:
+            if password != confirm:
+                st.error("Kata sandi dan konfirmasi tidak sama.")
+                return
+            conn = get_conn()
+            try:
+                account_id = rbac.create_new_customer_account(
+                    conn,
+                    display_name,
+                    normalisasi_telepon(phone),
+                    address,
+                    customer_type,
+                    password,
+                )
+            except (ValueError, sqlite3.IntegrityError) as error:
+                st.error(
+                    str(error)
+                    if isinstance(error, ValueError)
+                    else "Akun dengan nomor tersebut sudah terdaftar."
+                )
+            else:
+                st.session_state.pop("auth_user_id", None)
+                st.session_state["customer_account_id"] = account_id
+                st.success("Akun berhasil dibuat.")
+                st.rerun()
+            finally:
+                conn.close()
+
+
+def render_customer_dashboard(user):
+    rbac.require_permission(user["role"], "view_own_history")
+    orders = get_customer_orders(user["customer_id"])
+    month_prefix = date.today().strftime("%Y-%m")
+    current_month = [
+        order
+        for order in orders
+        if str(order["tanggal_masuk"]).startswith(month_prefix)
+    ]
+    st.markdown("### Dashboard pelanggan")
+    st.caption(
+        f"Riwayat akun **{user['display_name']}**. Data pesanan ini hanya "
+        "dapat dilihat oleh pemilik akun dan staf yang berwenang."
+    )
+    if st.button("Keluar akun pelanggan", key="customer_logout"):
+        st.session_state.pop("customer_account_id", None)
+        st.rerun()
+    columns = st.columns(2)
+    columns[0].metric("Pesanan bulan ini", len(current_month))
+    columns[1].metric(
+        "Total transaksi bulan ini",
+        rupiah(sum(order["total"] for order in current_month)),
+    )
+    order_tab, history_tab, account_tab = st.tabs(
+        ["Pesan laundry", "Riwayat pesanan", "Akun"]
+    )
+    with order_tab:
+        render_pesanan_baru(customer=user)
+    with history_tab:
+        if not orders:
+            st.info("Belum ada riwayat pesanan pada akun ini.")
+        else:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Kode": order["kode"],
+                            "Tanggal masuk": tanggal_indo(order["tanggal_masuk"]),
+                            "Layanan": order["daftar_layanan"],
+                            "Berat": f"{float(order['berat']):.1f} kg",
+                            "Total": rupiah(order["total"]),
+                            "Status pesanan": order["status_pesanan"],
+                            "Pembayaran": order["status_bayar"],
+                            "Estimasi selesai": tanggal_indo(
+                                order["estimasi_selesai"]
+                            ),
+                        }
+                        for order in orders
+                    ]
+                ),
+                hide_index=True,
+                width="stretch",
+            )
+    with account_tab:
+        render_change_password(user)
+
+
+def render_customer_portal():
+    user = get_signed_in_user()
+    if user and user["role"] == rbac.ROLE_END_USER:
+        if user.get("must_change_password"):
+            st.warning("Silakan ganti kata sandi sementara pada Dashboard owner.")
+        else:
+            st.info(
+                f"Anda masuk sebagai **{user['display_name']}**. "
+                "Riwayat pesanan tersedia pada tab Dashboard owner."
+            )
+        return
+    if user:
+        st.info("Sesi dashboard staf aktif. Pesanan pelanggan baru tetap dapat dibuat.")
+    guest_tab, account_tab = st.tabs(["Buat pesanan", "Akun pelanggan"])
+    with guest_tab:
+        render_pesanan_baru()
+    with account_tab:
+        render_customer_access()
+
+
+def render_pesanan_baru(customer=None):
     layanan_list = get_layanan()
     if not layanan_list:
         st.warning("Belum ada layanan. Atur layanan dari dashboard owner.")
@@ -1671,26 +2533,52 @@ def render_pesanan_baru():
 
     st.markdown("### Identitas pelanggan")
     kiri, kanan = st.columns(2)
+    if customer:
+        customer_details = get_customer_details(customer["customer_id"])
+        if customer_details is None:
+            st.error("Data akun pelanggan tidak ditemukan.")
+            return
+        name_key = f"customer_order_name_{customer['id']}"
+        phone_key = f"customer_order_phone_{customer['id']}"
+        address_key = f"customer_order_address_{customer['id']}"
+        type_key = f"customer_order_type_{customer['id']}"
+        name_value = customer_details["nama"]
+        phone_value = customer_details["telepon"]
+        address_value = customer_details["alamat"]
+        type_value = customer_details["jenis"]
+    else:
+        name_key, phone_key = "order_nama", "order_telepon"
+        address_key, type_key = "order_alamat", "order_jenis"
+        name_value = phone_value = address_value = ""
+        type_value = JENIS_PELANGGAN[0]
     nama = kiri.text_input(
         "Nama pelanggan",
         placeholder="Nama lengkap",
-        key="order_nama",
+        value=name_value,
+        key=name_key,
+        disabled=customer is not None,
     )
     telepon_input = kanan.text_input(
         "Nomor telepon / WhatsApp",
         placeholder="08xxxxxxxxxx",
-        key="order_telepon",
+        value=phone_value,
+        key=phone_key,
+        disabled=customer is not None,
     )
     alamat = st.text_area(
         "Alamat pelanggan",
         placeholder="Alamat lengkap",
         height=80,
-        key="order_alamat",
+        value=address_value,
+        key=address_key,
+        disabled=customer is not None,
     )
     jenis = st.selectbox(
         "Jenis pelanggan",
         JENIS_PELANGGAN,
-        key="order_jenis",
+        index=JENIS_PELANGGAN.index(type_value),
+        key=type_key,
+        disabled=customer is not None,
     )
     st.caption(
         "Nomor telepon yang sudah terdaftar akan otomatis memakai data pelanggan "
@@ -1746,12 +2634,19 @@ def render_pesanan_baru():
     )
     sudah_bayar = st.checkbox(
         "Pembayaran sudah diterima (lunas)",
-        value=True,
+        value=customer is None,
+        disabled=customer is not None,
         help=(
-            "Jika belum dibayar, status pembayaran menjadi Belum bayar dan dapat "
-            "diubah dari dashboard owner."
+            "Pelanggan tidak dapat menandai pembayaran lunas sendiri. "
+            "Petugas akan mengonfirmasi pembayaran."
+            if customer
+            else "Jika belum dibayar, status pembayaran menjadi Belum bayar."
         ),
-        key="order_sudah_bayar",
+        key=(
+            f"customer_order_paid_{customer['id']}"
+            if customer
+            else "order_sudah_bayar"
+        ),
     )
 
     if metode == "QRIS":
@@ -1837,6 +2732,7 @@ def render_pesanan_baru():
                 metode_bayar=metode,
                 sudah_bayar=sudah_bayar,
                 catatan=catatan.strip(),
+                authenticated_customer_id=customer["id"] if customer else None,
             )
             st.session_state["last_order_kode"] = kode
             st.session_state["thank_you_order_kode"] = kode
@@ -1882,15 +2778,27 @@ thank_you_order_kode = st.session_state.get("thank_you_order_kode")
 if thank_you_order_kode:
     render_thank_you(thank_you_order_kode)
 else:
-    tab_owner, tab_pelanggan = st.tabs(
-        ["Dashboard owner", "Dashboard pelanggan"]
-    )
+    current_user = get_signed_in_user()
+    if current_user and current_user["role"] == rbac.ROLE_END_USER:
+        if current_user.get("must_change_password"):
+            st.markdown("### Aktivasi akun pelanggan")
+            st.warning("Silakan ganti kata sandi sementara untuk melanjutkan.")
+            if st.button("Keluar akun pelanggan", key="forced_customer_logout"):
+                st.session_state.pop("customer_account_id", None)
+                st.rerun()
+            render_change_password(current_user)
+        else:
+            render_customer_dashboard(current_user)
+    else:
+        tab_dashboard, tab_pelanggan = st.tabs(
+            ["Dashboard Owner / Operasional", "Dashboard pelanggan"]
+        )
 
-    with tab_owner:
-        render_dashboard()
+        with tab_dashboard:
+            render_dashboard()
 
-    with tab_pelanggan:
-        render_pesanan_baru()
+        with tab_pelanggan:
+            render_customer_portal()
 
 st.markdown(
     '<div class="washco-footer">🫧 Wash&amp;Co · Dirawat dengan bersih, '

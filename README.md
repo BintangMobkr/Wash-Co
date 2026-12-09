@@ -1,8 +1,7 @@
 # Wash&Co - Sistem Pencatatan Laundry
 
-Aplikasi sederhana untuk mencatat pesanan laundry Wash&Co. Dibuat dengan
-**Streamlit** dan **SQLite**. Dashboard menggunakan tiga role dengan izin yang
-berbeda.
+Aplikasi pencatatan laundry Wash&Co dengan **Streamlit** dan **SQLite**.
+Dashboard memisahkan izin Owner, Kepala, Petugas, dan pelanggan (End-User).
 Tampilannya menggunakan tema laundry bernuansa biru dan aqua.
 
 ## Menjalankan aplikasi
@@ -35,9 +34,24 @@ py -m venv .venv
   - Mendapat izin operasional Petugas.
   - Dapat mengubah detail atau membatalkan pesanan dengan alasan yang tercatat.
   - Dapat mengelola tarif layanan dan membuat/menonaktifkan akun Petugas.
+  - Dapat mencatat biaya operasional dan target omzet/laba per bulan.
+  - Dapat menautkan pelanggan lama ke akun setelah memverifikasi identitasnya.
 - **Role Owner**
-  - Hanya melihat ringkasan usaha: jumlah pesanan, pesanan aktif, pendapatan lunas,
-    piutang, serta jumlah pesanan per layanan.
+  - Hanya melihat ringkasan dan tren usaha; tidak dapat melihat daftar/kontak
+    pelanggan atau mengubah data operasional.
+  - Dapat melihat omzet lunas hari ini, 7 hari terakhir, bulan berjalan, tren
+    6/12 bulan, target, layanan terlaris/paling sedikit, pelanggan berulang,
+    dan hari tersibuk.
+  - Estimasi laba hanya ditampilkan jika ada biaya tercatat dan selalu ditandai
+    sebagai estimasi; sistem tidak dapat memastikan semua biaya sudah dicatat.
+  - Data simulasi tersedia untuk presentasi dan tidak disimpan ke database nyata.
+- **Role pelanggan (End-User)**
+  - Dapat membuat akun baru atau masuk menggunakan nomor telepon dan kata sandi.
+  - Dapat membuat pesanan, melihat status dan riwayat transaksinya sendiri,
+    serta mengganti kata sandi.
+  - Akun pelanggan tidak dapat menandai pembayaran lunas; Petugas/Kepala
+    mengonfirmasi pembayaran.
+  - Nomor pelanggan lama hanya dapat ditautkan oleh Kepala setelah verifikasi.
   - Tidak dapat melihat daftar/kontak pelanggan atau mengubah data operasional.
 - **Akun dan keamanan**
   - Pembuatan awal memerlukan sandi dashboard owner lama dan hanya dapat
@@ -56,6 +70,15 @@ py -m venv .venv
   - Total biaya dan estimasi selesai dihitung otomatis.
   - Setelah pesanan disimpan, pelanggan mendapat halaman terima kasih dengan
     tautan komplain WhatsApp dan opsi unduh struk PDF.
+
+## Data biaya dan target
+
+Kepala mencatat biaya operasional aktual dan target omzet/laba melalui dashboard.
+Owner hanya melihat ringkasan baca-saja. Omzet dihitung dari transaksi lunas
+yang tidak dibatalkan, berdasarkan tanggal pesanan (tanggal pembayaran belum
+tersedia dalam skema). Laba ditampilkan sebagai estimasi: omzet lunas dikurangi
+biaya yang dicatat untuk bulan tersebut. Isi pencatatan biaya secara lengkap
+sebelum memakai angka ini untuk keputusan usaha.
 
 ## Tarif awal
 
